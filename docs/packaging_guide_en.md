@@ -54,6 +54,11 @@ To ensure system stability, multi-monitor safety, and compatibility with Compute
 * Community packages belong in the `extra` tier. Packages must **never overwrite core system files** (`/usr/bin/core/`, `/boot.lua`, `/startup.lua`, `/etc/systemd/`).
 * Dynamic user configuration files must reside in `/etc/conf/<pkgname>.conf` and be declared in the `.PKGINFO` `backup` field to avoid overwriting during upgrades.
 
+### 2.4. Shell, Exit Codes & Display Compatibility
+* **Exit Codes:** CLI tools must exit with a non-zero code on errors via `if _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end` (avoid calling `os.exit()`), so `&&`, `||`, and `$?` in `sh`/`bash` work properly.
+* **Pipes & `stdin`:** When invoked in a pipeline (`cmd1 | cmd2`), `sh`/`bash` injects `read()`, `io.read()`, and `_PIPE_STDIN = true` into the process environment. Use `shell.getRunningProgram()` to locate bundled assets relative to your script.
+* **Unified Mirrored Display:** Standard output is mirrored across the built-in screen and all attached monitors using the smallest shared resolution (`term.getSize()`). Programs can also target individual monitors via `> /dev/mon1` or `_G._DEVICE_MONITORS`.
+
 ---
 
 ## 3. Package Layout & Filesystem Paths
@@ -121,7 +126,7 @@ deps = coreutils, curl
 | `url` | Yes | Link to your GitHub repository or project homepage. |
 | `builddate` | Yes | Build timestamp string. |
 | `backup` | No | Configuration file paths preserved across updates. |
-| `deps` | No | Comma-separated list of required packages (e.g. `coreutils`). |
+| `deps` / `depends` | No | Comma-separated list of required packages (e.g. `coreutils`). Both `deps` and `depends` are accepted. |
 
 ---
 

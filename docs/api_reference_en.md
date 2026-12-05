@@ -1,290 +1,256 @@
 # Luna OS: Kernel & Subsystems Developer API Reference
 
-A comprehensive technical specification of all methods, system calls, virtual device nodes, and runtime abstractions created or intercepted by Luna OS across `boot.lua` (Stage-1 Bootloader/VFS), `startup.lua` (Stage-2 Systemd/Kernel), and userland libraries.
+A complete technical specification of all methods, system calls, process-management primitives, virtual device nodes, and runtime abstractions provided or intercepted by **Luna OS** across `boot.lua` (Stage-1 Bootloader/VFS), `startup.lua` (Stage-2 Systemd/Kernel), and core libraries.
 
 ---
 
 ## Table of Contents
 
 1. [Architecture & Boot Pipeline](#1-architecture--boot-pipeline)
-2. [Filesystem Interception & VFS (fs API)](#2-filesystem-interception--vfs-fs-api)
-3. [Virtual Device Nodes (/dev/*)](#3-virtual-device-nodes-dev)
-4. [Process Pseudo-Filesystem (/proc/*)](#4-process-pseudo-filesystem-proc)
-5. [Terminal Virtualization & Multi-Monitor Engine (term API)](#5-terminal-virtualization--multi-monitor-engine-term-api)
-6. [Event Subsystem & Seat Focus (os API)](#6-event-subsystem--seat-focus-os-api)
-7. [Kernel Syscall Dispatcher (_G.kernel & _G.SYS)](#7-kernel-syscall-dispatcher-_gkernel--_gsys)
-8. [Systemd Subsystem & Security DAC (_G.systemd)](#8-systemd-subsystem--security-dac-_gsystemd)
-9. [Shell Environment & Path Isolation (shell API)](#9-shell-environment--path-isolation-shell-api)
-10. [Virtual Terminal Library (/usr/lib/tty.lua)](#10-virtual-terminal-library-usrlibttylua)
-11. [Networking Layer & Protocol Stack (_G.LunaNet)](#11-networking-layer--protocol-stack-_glunanet)
+2. [Filesystem Interception & VFS (`fs` API)](#2-filesystem-interception--vfs-fs-api)
+3. [Virtual Device Nodes (`/dev/*`)](#3-virtual-device-nodes-dev)
+4. [Process Pseudo-Filesystem (`/proc/*`)](#4-process-pseudo-filesystem-proc)
+5. [Unified Mirrored Display & Terminal API (`term` & Display Globals)](#5-unified-mirrored-display--terminal-api-term--display-globals)
+6. [Process Manager (`_G.kernel.proc`)](#6-process-manager-_gkernelproc)
+7. [Kernel Syscall Dispatcher (`_G.kernel`, `_G.SYS`, `_G.ERRNO`)](#7-kernel-syscall-dispatcher-_gkernel-_gsys-_gerrno)
+8. [Systemd Subsystem & DAC Security (`_G.systemd`)](#8-systemd-subsystem--dac-security-_gsystemd)
+9. [Userland POSIX Shell (`sh` / `bash`) & `shell` API](#9-userland-posix-shell-sh--bash--shell-api)
+10. [Hardware Discovery (`_G.udev` / `_G.kernel.udev`)](#10-hardware-discovery-_gudev--_gkerneludev)
+11. [Networking Layer & Kernel ICMP (`_G.LunaNet`)](#11-networking-layer--kernel-icmp-_glunanet)
 
 ---
 
 ## 1. Architecture & Boot Pipeline
 
-Luna OS is designed as a modular, POSIX-compliant UNIX-like operating system running within ComputerCraft / CC: Tweaked and Create: Computer Energetics (CEE).
+Luna OS is a modular, POSIX-like operating system for ComputerCraft / CC: Tweaked and Create: Computer Energetics (CEE).
 
 ```mermaid
 flowchart TD
-    ROM["CraftOS ROM BIOS"] --> Stage1["boot.lua (Stage 1: VFS, Hardware Bus, RAID-0, DAC)"]
+    ROM["CraftOS ROM BIOS"] --> Stage1["boot.lua (Stage 1: VFS, RAID-0, devfs, procfs, DAC)"]
     Stage1 --> DevFS["devfs (/dev/*)"]
     Stage1 --> ProcFS["procfs (/proc/*)"]
-    Stage1 --> RAID0["RAID-0 Block Layer (CEE Storage Modules)"]
-    Stage1 --> Stage2["startup.lua (Stage 2: Systemd, Services, TTY Manager)"]
-    Stage2 --> SyscallEngine["Kernel Syscall Barrier (_G.kernel)"]
-    Stage2 --> vTerm["Terminal Virtualizer (Per-Coroutine CoroTerms)"]
-    Stage2 --> SeatRouter["Hardware Seat & Focus Controller (setFocus)"]
-    Stage2 --> Daemons["Background Daemons (cron, sshd, net, udev)"]
-    Stage2 --> Shells["Interactive TTY Shell Sessions (tty1..N)"]
+    Stage1 --> RAID0["RAID-0 Block Layer (mem, mem2..memN)"]
+    Stage1 --> Stage2["startup.lua (Stage 2: Kernel, Mirror Display, ProcMgr, Daemons)"]
+    Stage2 --> Mirror["Unified Mirrored Display (mirrorTerm / _G.DUAL_TERM)"]
+    Stage2 --> Syscall["Kernel Syscall Dispatcher (_G.kernel / _G.SYS)"]
+    Stage2 --> ProcMgr["Process & FD Manager (_G.kernel.proc)"]
+    Stage2 --> Daemons["Background Daemons (cron, sshd, dhcpd, kernel ICMP)"]
+    Stage2 --> Shell["Userland POSIX Shell (/usr/bin/core/sh.lua)"]
 ```
 
 ### Boot Sequence:
-1. **Hardware Discovery (`boot.lua`):** Probes CEE memory modules and peripheral monitors. Mounts physical storage units into a striped RAID-0 volume.
-2. **VFS Interception:** The global `fs` table is hooked to intercept `/dev`, `/proc`, and `/boot` paths while transparently wrapping physical storage in Discretionary Access Control (DAC) permission checks. Raw CraftOS methods are retained in `_G.ORIG_FS`.
-3. **Stage-2 Handoff (`startup.lua`):** Initializes the `systemd` supervisor, sets up per-coroutine terminal routing, maps connected screens to TTY sessions, configures user credentials, and starts background daemons.
+1. **Stage-1 (`boot.lua`):** Discovers CEE memory modules (`mem`, `mem2`..`memN`), mounts `/dev/raid0` -> `/` and `/dev/boot` (`/mem/boot`) -> `/boot`, hooks the global `fs` API with DAC checks, `/dev/*`, `/proc/*`, and `..` root clamping (`cleanPath`), and preserves raw CraftOS methods in `_G.ORIG_FS`.
+2. **Stage-2 (`startup.lua`):** Discovers built-in and attached monitors (prioritizing CEE pin/hub monitors), initializes the unified mirrored display (`mirrorTerm`), initializes `_G.kernel` and `_G.systemd`, starts background daemons, and hands off interactive sessions to `/usr/bin/core/sh.lua --login`.
 
 ---
 
-## 2. Filesystem Interception & VFS (fs API)
+## 2. Filesystem Interception & VFS (`fs` API)
 
-All file I/O operations pass through the Stage-1 VFS abstraction layer. Native implementations are preserved in `_G.ORIG_FS`.
+All `fs.*` calls pass through `boot.lua`. Raw CraftOS implementations are preserved in `_G.ORIG_FS` (`open`, `exists`, `isDir`, `isReadOnly`, `list`, `delete`, `makeDir`, `getSize`, `getFreeSpace`, `getCapacity`, `attributes`, `move`, `copy`, `find`, `complete`, `getDir`, `getName`, `combine`), and discovered RAID drives are listed in `_G.RAID_DRIVES`.
 
-| Method | Status | Signature | Technical Description |
-| :--- | :--- | :--- | :--- |
-| `fs.open` | **Intercepted** | `fs.open(path, mode)` | Intercepts virtual `/dev/*` nodes, dynamic `/proc/*` metrics, and striped RAID-0 block addresses. Performs DAC permission checks (`r`, `w`, `a`) via `systemd.checkAccess`. Returns either a standard file handle or a virtual stream object. |
-| `fs.exists` | **Intercepted** | `fs.exists(path)` | Returns `true` for valid virtual devices, procfs entries, and files on the active storage partition. Resolves relative paths against the active working directory. |
-| `fs.isDir` | **Intercepted** | `fs.isDir(path)` | Identifies virtual mount points (`/dev`, `/proc`, `/boot`, `/etc`) as directories. Returns `false` for character and block device nodes. |
-| `fs.list` | **Intercepted** | `fs.list(path)` | Combines on-disk directory contents with virtual device registrations (in `/dev`) or active process IDs (in `/proc`). |
-| `fs.getSize` | **Intercepted** | `fs.getSize(path)` | Computes exact byte size across striped RAID-0 chunk fragments or calculates dynamic stream lengths for pseudo-files. |
-| `fs.attributes` | **Intercepted** | `fs.attributes(path)` | Returns POSIX-compatible file attributes, including numeric octal permission masks (`mode`), owner user, owner group, size, and modification timestamps. |
-| `fs.makeDir` | **Intercepted** | `fs.makeDir(path)` | Enforces write permissions on the parent directory before creation. Recursively ensures parent paths exist. |
-| `fs.delete` | **Intercepted** | `fs.delete(path)` | Protects system mounts and virtual character devices. Enforces DAC write permissions on target directory. |
-| `fs.copy` | **Intercepted** | `fs.copy(src, dst)` | Performs streaming copy across mount boundaries and striped storage volumes, validating read permissions on source and write permissions on target. |
-| `fs.move` | **Intercepted** | `fs.move(src, dst)` | Performs atomic move within the same storage module or block-by-block migration across distinct partitions. |
-| `fs.isReadOnly` | **Intercepted** | `fs.isReadOnly(path)` | Returns `true` for immutable kernel pseudo-files (`/proc/*`) and system mount points. |
-
----
-
-## 3. Virtual Device Nodes (/dev/*)
-
-Luna OS exposes hardware, kernel utilities, and terminal sinks as character and block devices inside `/dev/`.
-
-| Node | Perms | Mode | Description |
-| :--- | :--- | :--- | :--- |
-| `/dev/null` | `0666` | `r`, `w`, `a` | Discards all written bytes; reads return immediate EOF (`nil`). |
-| `/dev/zero` | `0444` | `r`, `rb` | Produces an infinite byte stream of binary zeros (`\0`). |
-| `/dev/random`, `/dev/urandom` | `0444` | `r`, `rb` | Cryptographically seeded pseudorandom byte generator. |
-| `/dev/terminal`, `/dev/console` | `0666` | `w`, `a` | Direct write pipeline targeting the primary computer chassis screen buffer. |
-| `/dev/tty` | `0666` | `r`, `w`, `a` | Dynamically points to the virtual workspace / monitor belonging to the caller's running coroutine. |
-| `/dev/tty1` .. `/dev/ttyN` | `0660` | `w`, `a` | Writes directly to target virtual workspace buffer, irrespective of which screen is currently in focus. |
-| `/dev/mon0` .. `/dev/monN` | `0666` | `w`, `a` | Direct sink for hardware peripheral monitors attached to wired network cables or chassis sides. |
-| `/dev/<name>` (e.g. `/dev/left`) | `0666` | `w`, `a` | Named monitor aliases defined in `/etc/conf/system.lua`. |
-| `/dev/speaker`, `/dev/sound` | `0660` | `w`, `wb` | Direct audio sink streaming DFPWM / PCM audio chunks to attached audio peripherals. |
-| `/dev/raid0` | `0600` | `r`, `w` | Raw block storage interface providing linear byte offset addressing over striped memory modules. |
-| `/dev/boot` | `0600` | `r`, `w` | Direct block partition interface targeting the primary boot EEPROM / bootstrap module. |
-
----
-
-## 4. Process Pseudo-Filesystem (/proc/*)
-
-Kernel runtime metrics and process states are accessible as read-only files in `/proc/`.
-
-| File Path | Output Format | Description |
+| Method | Signature | Technical Description |
 | :--- | :--- | :--- |
-| `/proc/version` | Plain text | Luna OS kernel version, build timestamp, and compiler details. |
-| `/proc/uptime` | Plain text | Decimal seconds since machine power-on and idle timer metrics. |
-| `/proc/meminfo` | Key-Value | Total, free, and used memory bytes across all detected storage modules. |
-| `/proc/cpuinfo` | Key-Value | Host computer architecture, computer ID, and clock frequency. |
-| `/proc/partitions` | Tabular | List of mounted memory modules, chunk sizes, and capacity. |
-| `/proc/mounts` | Tabular | Mount points, underlying device nodes, filesystem types, and mount flags. |
-| `/proc/<PID>/status` | Key-Value | Process name, state (`running`, `sleeping`, `dead`), UID, GID, and parent PID. |
-| `/proc/<PID>/cmdline` | Plain text | Full argument string passed when the process was spawned. |
+| `fs.open` | `fs.open(path, mode)` | Intercepts `/dev/*`, `/proc/*`, `/boot/*`, and striped RAID-0 chunks. Enforces DAC (`r`, `w`, `a`) via `systemd.checkAccess`. |
+| `fs.exists` | `fs.exists(path)` | Checks virtual `/dev`, `/proc`, `/boot`, and RAID-0 files. |
+| `fs.isDir` | `fs.isDir(path)` | Identifies directories and virtual mount roots (`/dev`, `/proc`, `/proc/net`, `/boot`). |
+| `fs.isReadOnly` | `fs.isReadOnly(path)` | Returns `true` for `/proc/*` and read-only `/dev/*` nodes (`/dev/zero`, `/dev/random`, `/dev/urandom`, `/dev/raid0`, `/dev/boot`). |
+| `fs.makeDir` | `fs.makeDir(path)` | Creates directories on RAID-0 / `/boot` after DAC parent write checks. |
+| `fs.delete` | `fs.delete(path)` | Deletes files/directories after DAC write checks; blocks deletion of protected virtual paths. |
+| `fs.getSize` | `fs.getSize(path)` | Computes exact size across RAID-0 chunks or dynamic virtual nodes. |
+| `fs.getFreeSpace` | `fs.getFreeSpace(path)` | Returns free space across `/boot` or the combined RAID-0 pool. |
+| `fs.attributes` | `fs.attributes(path)` | Returns `{ size, isDir, isReadOnly, created, modified, mode, owner, group }`. |
+| `fs.list` | `fs.list(path)` | Lists merged RAID-0 entries, `/dev/*` nodes, or `/proc/*` dynamic entries. |
+| `fs.copy` | `fs.copy(from, to)` | Streaming copy across mounts and RAID-0 chunks with DAC checks. |
+| `fs.move` | `fs.move(from, to)` | Moves files/directories across mounts with DAC checks. |
+| `fs.find` | `fs.find(wildcard)` | Glob pattern matching across VFS paths. |
+| `fs.complete` | `fs.complete(path, location, includeFiles, includeDirs)` | Path completion for shell and CLI tools. |
 
 ---
 
-## 5. Terminal Virtualization & Multi-Monitor Engine (term API)
+## 3. Virtual Device Nodes (`/dev/*`)
 
-The global `term` object is replaced by a thread-aware virtual dispatcher (`vTerm`). Standard ComputerCraft terminal calls automatically execute within the buffer assigned to the active coroutine.
-
-### Dynamic Coroutine Context Resolution (`getCoroTerm`):
-```lua
-local function getCoroTerm()
-    local co = coroutine.running()
-    if not co then return nativeTerm end
-    if coroTerms[co] then return coroTerms[co] end
-    local myTTY = ttyOwners[co]
-    if myTTY and ttyTerms[myTTY] then return ttyTerms[myTTY] end
-    return nativeTerm
-end
-```
-
-### Virtualized Terminal Operations:
-* `term.write(text)`: Outputs text at the current cursor coordinate on the caller's virtual terminal.
-* `term.clear()`: Clears only the virtual screen buffer belonging to the calling coroutine.
-* `term.setCursorPos(x, y)` / `term.getCursorPos()`: Controls cursor position within the caller's screen space.
-* `term.getSize()`: Returns dimensions computed specifically for the active screen's physical block count and scale.
-* `term.setTextColor(color)` / `term.setBackgroundColor(color)`: Sets foreground/background draw colors.
-* `term.blit(text, fg, bg)`: High-performance multi-color character blitting directly to the caller's buffer.
-* `term.redirect(target)`: Explicitly rebinds output from the current thread to a different screen or `window` object.
-* `term.native()`: Always returns the raw physical computer chassis terminal, bypassing virtualization.
-
----
-
-## 6. Event Subsystem & Seat Focus (os API)
-
-Luna OS hooks `os.pullEvent` and `os.pullEventRaw` to provide seat isolation across multi-monitor setups.
-
-```mermaid
-sequenceDiagram
-    participant User as Keyboard / User
-    participant CC as ComputerCraft Hardware
-    participant Kernel as os.pullEventRaw Hook
-    participant ActiveTTY as Active Seat (Focused TTY)
-    participant OtherTTY as Background TTYs
-
-    User->>CC: Key Press / Char Event
-    CC->>Kernel: Hardware Event Received
-    alt Event is Key / Char / Paste
-        Kernel->>ActiveTTY: Deliver to Focused TTY Only
-        Note over OtherTTY: Event Blocked (No Stealing)
-    else Event is Timer / Network / Redstone
-        Kernel->>ActiveTTY: Broadcast Delivery
-        Kernel->>OtherTTY: Broadcast Delivery
-    end
-```
-
-### Focus APIs:
-* **`_G.setFocus(target)`**
-  * **Parameters:** `target` (*string|number*) — Device path (`"/dev/mon1"`), alias (`"left"`), or workspace number (`1`).
-  * **Returns:** `boolean, string?` — `true` on success, or `false, err` if target device is not found.
-  * **Effect:** Directs subsequent keyboard strokes and text input exclusively to the specified screen.
-* **`_G.getFocus()`**
-  * **Returns:** `string` — Canonical device path of currently focused terminal (e.g. `"/dev/mon1"`).
-* **`_G._DEVICE_MONITORS`**
-  * **Type:** `table<string, table>` — Global mapping of all registered device names and paths to monitor terminal objects.
-
----
-
-## 7. Kernel Syscall Dispatcher (_G.kernel & _G.SYS)
-
-Kernel procedures run behind a privilege barrier executed via `_G.kernel.syscall(SYS_ID, ...)`.
-
-| Syscall | Code | Arguments | Return Values | Description |
-| :--- | :---: | :--- | :--- | :--- |
-| `SYS.EXIT` | 1 | `(code)` | `void` | Terminates calling process and returns exit code. |
-| `SYS.SPAWN` | 2 | `(name, cmd, targetUser, ppid)` | `pid` or `nil, err` | Spawns a new process in an isolated thread. |
-| `SYS.READ` | 3 | `(fd, count)` | `data` | Reads up to `count` bytes from file descriptor. |
-| `SYS.WRITE` | 4 | `(fd, data)` | `bytesWritten` | Writes string or binary buffer to descriptor. |
-| `SYS.OPEN` | 5 | `(path, mode)` | `fd` or `nil, err` | Opens virtual or physical file with DAC check. |
-| `SYS.CLOSE` | 6 | `(fd)` | `boolean` | Flushes and closes file descriptor. |
-| `SYS.GETPID` | 7 | `()` | `pid` | Returns process ID of caller. |
-| `SYS.GETPPID` | 8 | `()` | `ppid` | Returns parent process ID of caller. |
-| `SYS.KILL` | 9 | `(pid, signal)` | `boolean, err?` | Sends POSIX signal to target PID. |
-| `SYS.SYNC` | 10 | `()` | `boolean` | Flushes dirty filesystem buffers to physical drives. |
-| `SYS.REBOOT` | 11 | `()` | `void` | Syncs filesystem and reboots machine. |
-| `SYS.POWEROFF` | 12 | `()` | `void` | Syncs filesystem and powers off machine. |
-| `SYS.UPTIME` | 13 | `()` | `number` | Returns system uptime in seconds. |
-| `SYS.UNAME` | 14 | `()` | `table` | Returns `{ sysname, nodename, release, version, machine }`. |
-| `SYS.PROCLIST` | 15 | `()` | `table` | Returns list of all active process descriptors. |
-| `SYS.CHECKACCESS`| 16 | `(path, req)` | `boolean` | Validates caller permissions for `'r'`, `'w'`, or `'x'`. |
-| `SYS.GETUSER` | 17 | `()` | `string` | Returns active username associated with thread. |
-| `SYS.SETUSER` | 19 | `(newUser)` | `boolean, err?` | Switches thread user identity (root only). |
-| `SYS.HOSTNAME` | 21 | `[newHostname]` | `string` | Gets or sets machine network hostname. |
-| `SYS.USERADD` | 22 | `(username, ...)` | `boolean, err?` | Registers a new user account with home directory. |
-| `SYS.USERDEL` | 23 | `(username, rmHome)`| `boolean, err?` | Removes existing user account from system. |
-| `SYS.DEVLIST` | 24 | `()` | `table` | Lists all detected hardware devices and buses. |
-| `SYS.GETHOME` | 25 | `(user)` | `string` | Returns canonical home directory path for user. |
-| `SYS.GETCONFIG` | 26 | `(app, user)` | `string` | Resolves standard `/etc/conf/` or `~/.config/` directory. |
-| `SYS.GETTTY` | 27 | `()` | `string` | Returns TTY name bound to calling thread. |
-| `SYS.SETTTY` | 28 | `(targetTTY)` | `boolean` | Migrates calling thread to another virtual terminal. |
-
----
-
-## 8. Systemd Subsystem & Security DAC (_G.systemd)
-
-`_G.systemd` enforces Discretionary Access Control (DAC) security policies and manages background daemons.
-
-### User & Authentication Methods:
-* **`systemd.getUser(username)`**: Returns user table `{ uid, gid, home, shell, password }`.
-* **`systemd.verifyPassword(username, password)`**: Compares input password against stored salted hash.
-* **`systemd.setPassword(username, newPass)`**: Updates password hash for specified account.
-* **`systemd.userAdd(username, password, uid, gid, gecos, home, shell)`**: Creates account and initializes home directory.
-* **`systemd.userDel(username, removeHome)`**: Deletes user and optionally purges `/home/<user>`.
-
-### DAC Security Engine:
-* **`systemd.checkAccess(path, user, req)`**:
-  * Evaluates `'r'`, `'w'`, or `'x'` requests.
-  * Root account (`user == "root"`) automatically bypasses checks.
-  * Standard users are matched against Owner bits, Group bits, and Others bits.
-* **`systemd.chmod(path, mode)`**: Sets octal mode permissions (`"0755"`, `"0600"`).
-* **`systemd.chown(path, owner, group)`**: Updates owner UID/name and GID/group name.
-
-### Daemon Lifecycle Controller:
-* **`systemd.serviceList()`**: Returns status table of all configured system services.
-* **`systemd.serviceStart(name)`**: Launches background daemon in a supervised thread.
-* **`systemd.serviceStop(name)`**: Terminates background daemon.
-* **`systemd.serviceEnable(name)`**: Marks daemon for automatic startup on system boot.
-* **`systemd.serviceDisable(name)`**: Disables automatic startup on system boot.
-
----
-
-## 9. Shell Environment & Path Isolation (shell API)
-
-Luna OS sanitizes the execution environment to prevent ROM contamination and ensure reliable POSIX-style script execution.
-
-| Method | Status | Description |
+| Node | Modes | Description |
 | :--- | :--- | :--- |
-| `shell.resolveProgram(command)` | **Intercepted** | Searches command strictly within `/usr/bin/core`, `/usr/bin/extra`, `/usr/bin`, and `/etc`. Explicitly blocks `/rom/` leaks. |
-| `shell.programs()` | **Intercepted** | Discovers all installed userland utilities across Luna PATH without standard CraftOS ROM tools. |
-| `shell.complete(line)` | **Intercepted** | Context-aware autocompletion for programs, flags, and local filesystem paths. |
-| `shell.setPath(path)` | **Standard** | Configures colon-separated binary search paths. |
-| `shell.setDir(dir)` | **Standard** | Sets active working directory. |
-| `shell.setAlias(alias, target)` | **Standard** | Registers short command aliases (e.g. `adduser` -> `useradd`). |
+| `/dev/null` | `r`, `w`, `a` | Discards all written bytes; reads return immediate EOF (`nil`). |
+| `/dev/zero` | `r`, `rb` | Produces binary zeros (`\0`). |
+| `/dev/random`, `/dev/urandom` | `r`, `rb` | Pseudorandom byte stream generator. |
+| `/dev/tty` | `r`, `w`, `a` | Active terminal stream for the calling process/coroutine. |
+| `/dev/terminal`, `/dev/console` | `w`, `a` | Direct output sink to the primary computer terminal. |
+| `/dev/tty1` .. `/dev/ttyN` | `w`, `a` | Legacy TTY device paths (routed to available terminal/monitor). |
+| `/dev/mon0` .. `/dev/monN`, `/dev/mon`, `/dev/monitor` | `w`, `a` | Direct output sinks for attached peripheral / CEE monitors. |
+| `/dev/speaker`, `/dev/speaker0`, `/dev/dsp`, `/dev/audio`, `/dev/sound` | `w`, `wb` | Audio sink supporting both raw PCM/DFPWM chunks and text note commands (e.g. `echo "bell" > /dev/speaker`). |
+| `/dev/raid0` | `r` | Raw RAID-0 block metadata / device node. |
+| `/dev/boot` | `r` | Primary boot partition device node (`/mem/boot`). |
 
 ---
 
-## 10. Virtual Terminal Library (/usr/lib/tty.lua)
+## 4. Process Pseudo-Filesystem (`/proc/*`)
 
-The `tty` library provides programmatic multi-screen and workspace controls for userland software.
-
-```lua
-local tty = require("tty")
-
--- Enumerate all active TTYs and attached monitors
-local workspaces = tty.list()
-
--- Send notification directly to monitor 2 without stealing user focus
-tty.write("tty2", "Background build completed successfully.\n")
-
--- Switch interactive keyboard focus to monitor 2
-tty.switch("tty2")
-```
-
-### Method Summary:
-* **`tty.list()`**: Returns table of all available workspaces, their TTY identifiers, and mapped peripherals.
-* **`tty.get(name)`**: Returns the virtual terminal object for the given TTY.
-* **`tty.current()`**: Returns the TTY identifier running the calling process.
-* **`tty.write(name, text)`**: Writes text directly to `/dev/<name>`.
-* **`tty.clear(name)`**: Clears the buffer and resets cursor position for the target TTY.
-* **`tty.switch(name)`**: Rebinds active keyboard focus to the target TTY.
-* **`tty.run(name, command, ...)`**: Spawns a program directly inside the target TTY buffer.
+| File Path | Description |
+| :--- | :--- |
+| `/proc/uptime` | System uptime in seconds. |
+| `/proc/meminfo` | Total, free, and used storage metrics across memory modules. |
+| `/proc/version` | Luna OS kernel version string. |
+| `/proc/cpuinfo` | Host architecture and ComputerCraft computer ID. |
+| `/proc/net/dev` | Network interface RX/TX byte and packet counters. |
 
 ---
 
-## 11. Networking Layer & Protocol Stack (_G.LunaNet)
+## 5. Unified Mirrored Display & Terminal API (`term` & Display Globals)
 
-`_G.LunaNet` (implemented in `/usr/bin/core/net.lua`) provides structured packet transmission over CC wireless modems and CEE wired cables.
+Luna OS uses a **unified mirrored display** (`mirrorTerm`) instead of isolated per-TTY sessions. All terminal output (`term`, `print`, `write`, `printError`) is mirrored across the built-in chassis screen and every attached monitor simultaneously, using the smallest shared dimensions (`w`, `h`) so layouts never clip.
 
-### Core Networking Methods:
-* **`net.send(targetIp, port, payload, protocol, reqId)`**:
-  * Broadcasts or unicasts structured `LUNA_NET` packets across all available network interfaces.
-  * Auto-encapsulates headers: `{ protocol = "LUNA_NET", type = "DATA", src_ip, dst_ip, src_port, dst_port, payload, req_id }`.
-* **`net.listen(port, callback)`**: Registers an event handler for incoming packets targeting the specified port.
-* **`net.loadConfig()`**: Parses `/etc/conf/network.conf` (`ip`, `netmask`, `gateway`, `hostname`).
-* **`net.saveConfig(configTable)`**: Saves active network parameters to persistent storage.
+### Display Globals:
+* **`_G.DUAL_TERM`**: The active `mirrorTerm` dispatcher table.
+* **`_G._DEVICE_MONITORS`**: `table<string, table>` mapping device names/paths (e.g. `"/dev/mon1"`, `"mon1"`, `"/dev/terminal"`) to monitor terminal objects.
+* **`_G._MONITOR_LIST`**: Array of `{ name, dev, obj }` entries for all discovered screens (built-in + CEE pin/hub monitors + wired/adjacent monitors).
+* **`_G.term`**: Virtualized `vTerm` dispatcher that respects per-coroutine `term.redirect()` targets (`coroTerms[co]`), process file descriptors (`fd[1]`/`fd[2]`), and falls back to `mirrorTerm`.
+* **`_G._ORIG_WRITE` / `_G._ORIG_PRINT` / `_G._ORIG_PRINT_ERROR`**: Original unhooked CraftOS output functions saved before FD redirection.
+
+> **Note on legacy TTY APIs:** `focus`, `chvt`, and `tty` remain installed for script compatibility, reporting unified mirrored display status cleanly.
+
+---
+
+## 6. Process Manager (`_G.kernel.proc`)
+
+`_G.kernel.proc` manages cooperative userland processes, per-process working directories (`cwd`), environment tables (`env`), file descriptors (`fds` 0/1/2+), pipes, and exit codes.
+
+| Method | Signature | Description |
+| :--- | :--- | :--- |
+| `kernel.proc.spawn` | `spawn(name, cmd, user, ppid, opts)` | Creates a process entry and coroutine (`opts.fn`), inherits `cwd`/`env`/`fds` from parent, registers it in `procThreads`, and returns `pid`. |
+| `kernel.proc.wait` | `wait(pid)` | Blocks until `pid` enters zombie state (`"Z"`), reaps it, updates parent `env["?"]`, and returns `exitCode`. |
+| `kernel.proc.kill` | `kill(pid, sig)` | Sends signal `sig` (default `15`) to `pid`; terminates process (protected PID 1). |
+| `kernel.proc.get` | `get(pid)` | Returns process table entry for `pid`. |
+| `kernel.proc.current` | `current()` | Returns process table entry for the currently running coroutine (falls back to PID 2). |
+| `kernel.proc.list` | `list()` | Returns sanitized array of active processes `{ pid, ppid, user, name, cmd, state, startTime, exitCode, cwd }`. |
+
+---
+
+## 7. Kernel Syscall Dispatcher (`_G.kernel`, `_G.SYS`, `_G.ERRNO`)
+
+System calls are invoked via `_G.kernel.syscall(idOrName, ...)` or `_G.syscall(idOrName, ...)`. Both numeric `SYS.*` constants and lowercase string names are accepted.
+
+### Convenience Methods on `_G.kernel`:
+* `kernel.version` (`"Luna Kernel 0.2"`) and `kernel.bios` (`"Luna BIOS v0.2"`)
+* `kernel.uptime()` -> `SYS.UPTIME`
+* `kernel.getUser()` -> `SYS.GETUSER`
+* `kernel.setUser(u)` -> `SYS.SETUSER`
+* `kernel.getHome(u)` -> `SYS.GETHOME`
+* `kernel.getConfigDir(app, u)` -> `SYS.GETCONFIG`
+* `kernel.getHostname()` -> `SYS.HOSTNAME`
+* `kernel.sync()` -> `SYS.SYNC`
+* `kernel.proc` -> Process Manager table
+* `kernel.udev` -> Udev module table
+* `kernel.syscall(id, ...)` -> Syscall dispatcher
+
+### Complete Syscall Table (`_G.SYS`):
+
+| Constant | Code | String Name | Arguments | Returns | Description |
+| :--- | :---: | :--- | :--- | :--- | :--- |
+| `SYS.EXIT` | `1` | `"exit"` | `(code)` | *(throws exit)* | Sets process `exitCode` and terminates process cleanly inside `proc.spawn`. |
+| `SYS.SPAWN` | `2` | `"spawn"` | `(name, cmd, targetUser, ppid, opts)` | `pid` or `nil, err, errno` | Spawns a child process (only `root` may spawn as another user). |
+| `SYS.READ` | `3` | `"read"` | `(fd, count)` | `data` or `nil, err, errno` | Reads from process file descriptor `fd` (stdin/pipe/file). |
+| `SYS.WRITE` | `4` | `"write"` | `(fd, data)` | `bytes` or `nil, err, errno` | Writes string/bytes to process file descriptor `fd` (stdout/stderr/pipe/file). |
+| `SYS.OPEN` | `5` | `"open"` | `(path, mode)` | `fd` or `nil, err, errno` | Opens a file into the calling process's FD table. |
+| `SYS.CLOSE` | `6` | `"close"` | `(fd)` | `0` or `nil, err, errno` | Closes an open file descriptor. |
+| `SYS.WAIT` | `7` | `"wait"` | `(pid)` | `exitCode` or `nil, err, errno` | Waits for child `pid` to exit and returns its exit code. |
+| `SYS.CHDIR` | `12` | `"chdir"` | `(newPath)` | `0` or `nil, err, errno` | Changes calling process `cwd` (and syncs `shell.setDir`) after DAC `"x"` check. |
+| `SYS.GETPID` | `20` | `"getpid"` | `()` | `pid` | Returns calling process PID. |
+| `SYS.SETUID` | `23` | `"setuid"` | `(newUser)` | `0` or `nil, err, errno` | Alias of `SYS.SETUSER`. |
+| `SYS.GETUID` | `24` | `"getuid"` | `()` | `username` | Alias of `SYS.GETUSER`. |
+| `SYS.SYNC` | `36` | `"sync"` | `()` | `0` | Flushes / syncs filesystem state. |
+| `SYS.KILL` | `37` | `"kill"` | `(pid, sig)` | `0` or `nil, err, errno` | Terminates target PID (enforces owner/root check). |
+| `SYS.PIPE` | `42` | `"pipe"` | `()` | `rFd, wFd` | Allocates an in-memory pipe pair in the calling process's FD table. |
+| `SYS.DUP2` | `63` | `"dup2"` | `(oldFd, newFd)` | `newFd` or `nil, err, errno` | Duplicates `oldFd` onto `newFd` (e.g. redirecting fd 0/1/2). |
+| `SYS.GETPPID` | `64` | `"getppid"` | `()` | `ppid` | Returns parent PID of calling process. |
+| `SYS.REBOOT` | `88` | `"reboot"` | `()` | `void` or `nil, err, errno` | Syncs and reboots machine (`root` only). |
+| `SYS.POWEROFF` | `89` | `"poweroff"` | `()` | `void` or `nil, err, errno` | Syncs and shuts down machine (`root` only). |
+| `SYS.UPTIME` | `116` | `"uptime"` | `()` | `number` | Returns `os.clock()`. |
+| `SYS.UNAME` | `122` | `"uname"` | `()` | `table` | Returns `{ sysname, nodename, release, version, machine }`. |
+| `SYS.PROCLIST` | `150` | `"proclist"` | `()` | `table` | Returns `proc_mgr.list()`. |
+| `SYS.CHECKACCESS` | `151` | `"checkaccess"` | `(path, req)` | `boolean` | Evaluates DAC access (`"r"`, `"w"`, `"x"`) for caller. |
+| `SYS.GETUSER` | `152` | `"getuser"` | `()` | `username` | Returns active user (`_G.CURRENT_USER`). |
+| `SYS.SETUSER` | `153` | `"setuser"` | `(newUser)` | `0` or `nil, err, errno` | Switches user identity (`root` only). |
+| `SYS.HOSTNAME` | `154` | `"hostname"` | `([newHostname])` | `hostname` or `0` | Gets hostname, or sets `/etc/hostname` (`root` only). |
+| `SYS.USERADD` | `160` | `"useradd"` | `(username, password, uid, gid, gecos, home, shell_path)` | `userObj` or `nil, err, errno` | Creates a new user (`root` only). |
+| `SYS.USERDEL` | `161` | `"userdel"` | `(username, removeHome)` | `0` or `nil, err, errno` | Deletes a user (`root` only). |
+| `SYS.DEVLIST` | `170` | `"devlist"` | `()` | `table` | Lists discovered hardware devices, types, interfaces, and methods. |
+| `SYS.GETHOME` | `180` | `"gethome"` | `([targetUser])` | `string` | Returns home directory for `targetUser` (default caller). |
+| `SYS.GETCONFIG` | `181` | `"getconfig"` | `(appName, [targetUser])` | `string` | Returns `/etc/conf/<appName>` (for `root`) or `<home>/.config/<appName>`. |
+| `SYS.GETENV` | `182` | `"getenv"` | `(key)` | `string?` | Reads environment variable from current process `env`. |
+| `SYS.SETENV` | `183` | `"setenv"` | `(key, val)` | `0` | Sets environment variable in current process `env`. |
+| `SYS.GETCWD` | `184` | `"getcwd"` | `()` | `string` | Returns current process working directory. |
+
+### Error Codes (`_G.ERRNO`):
+* `ERRNO.EPERM` (`1`): Operation not permitted
+* `ERRNO.ENOENT` (`2`): No such file or directory
+* `ERRNO.ESRCH` (`3`): No such process
+* `ERRNO.EACCES` (`13`): Permission denied
+* `ERRNO.EINVAL` (`22`): Invalid argument
+
+---
+
+## 8. Systemd Subsystem & DAC Security (`_G.systemd`)
+
+Implemented in `/etc/systemd.lua` (`repo/core/systemd/systemd.lua`):
+
+* `systemd.init()` — Initializes `/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/sudoers`, and `/etc/perms.db`.
+* `systemd.hashPassword(plainPassword)` — Generates salted password hash.
+* `systemd.verifyPassword(username, candidatePassword)` — Verifies user password against `/etc/shadow`.
+* `systemd.setPassword(username, newPlainPassword)` — Updates password hash.
+* `systemd.getUser(username)` / `systemd.getUserByUid(uid)` — Looks up user metadata.
+* `systemd.getUserHome(username)` — Resolves home path.
+* `systemd.loadPasswd()` / `systemd.savePasswd(users)` — Reads/writes `/etc/passwd` & `/etc/shadow`.
+* `systemd.addUser(username, password, uid, gid, gecos, home, shell_path)` — Creates user + home directory.
+* `systemd.delUser(username, removeHome)` — Deletes user (and optionally home directory).
+* `systemd.loadPerms()` / `systemd.savePerms(perms)` — Loads/saves DAC permission database.
+* `systemd.getFileAttr(path)` — Returns `{ owner, group, mode }`.
+* `systemd.setFileAttr(path, owner, group, mode)` — Sets owner, group, and symbolic/octal permissions.
+* `systemd.checkAccess(path, user, req)` — Evaluates `'r'`, `'w'`, `'x'` access for `user`.
+* `systemd.checkSudoers(username)` — Checks user and group (`%wheel`, `%sudo`) entries in `/etc/sudoers`.
+
+---
+
+## 9. Userland POSIX Shell (`sh` / `bash`) & `shell` API
+
+Interactive and script execution is handled by `/usr/bin/core/sh.lua` (and `/usr/bin/core/bash.lua`).
+
+### Execution & Features:
+* **Process Spawning:** External `.lua` commands run via `loadfile(full, "t", childEnv)` + `_G.kernel.proc.spawn` + `_G.kernel.proc.wait`, returning the exact `exitCode` to `$?`, `&&`, `||`, and `;`.
+* **Builtins:** `echo`, `test` / `[`, `export`, `read`, `cd` (with `..` normalization above `/`), `pwd`, `env`, `exit`, `true`, `false`, plus `if`/`elif`/`else`/`fi`, `for`, `while`, and shell functions.
+* **Pipes (`|`) & Redirection (`>`, `>>`, `<`, `/dev/monN`):**
+  * Output is captured via a cursor-aware `captureTerm` (tracking `cx`, `cy`, `setCursorPos`, `scroll`, and actual `oldTerm.getSize()`).
+  * When piped (`cmd1 | cmd2`), `childEnv` injects `read()`, `io.read(fmt)`, and `_PIPE_STDIN = true` into the downstream command so CLI utilities can read line-by-line or `*a` from `stdin`.
+* **`shell` API in `childEnv`:**
+  * `shell.getRunningProgram()` returns the exact path of the executed `.lua` file (`full`), even when invoked from `sh`/`bash`.
+  * `shell.resolveProgram(cmd)`, `shell.programs()`, `shell.complete(line)`, `shell.resolve(path)`, `shell.dir()`, `shell.setDir(dir)`, `shell.setPath(path)`, `shell.setAlias(alias, target)`.
+
+---
+
+## 10. Hardware Discovery (`_G.udev` / `_G.kernel.udev`)
+
+Implemented in `/usr/bin/core/udev.lua` (`repo/core/systemd/udev.lua`):
+
+* `udev.list()` — Enumerates all attached CC:Tweaked peripherals, CEE network/signal buses, pin/hub monitors (`cee.getMonitors`, `cee.listHubs`), drives, speakers, and modems.
+* `udev.find(filter)` — Filters discovered devices by type, side, or attribute table.
+* `udev.get(query)` — Resolves a single device by `/dev/*` path, name, or peripheral ID.
+
+---
+
+## 11. Networking Layer & Kernel ICMP (`_G.LunaNet`)
+
+Implemented in `/usr/bin/core/net.lua` (`repo/core/iproute2/net.lua`):
+
+* `net.getStats()` — Returns `{ rx_bytes, tx_bytes, rx_packets, tx_packets }`.
+* `net.trackTX(bytes)` / `net.trackRX(bytes)` — Updates interface traffic counters.
+* `net.getMAC()` — Returns deterministic MAC address for the host computer.
+* `net.loadConfig()` / `net.saveConfig(conf)` — Loads/saves `/etc/conf/network.conf`.
+* `net.checkPinStatus(overridePin)` — Checks active CEE signal pin or Fabric bus availability.
+* `net.resolveHost(target, timeout, overridePin)` — Resolves hostname via `/etc/hosts` or DNS query.
+* `net.resolve(targetIP, pin, timeout)` — Performs ARP/neighbor discovery for `targetIP`.
+* `net.request(targetIP, port, payload, timeout, overridePin)` — Sends a packet and awaits matching response.
+* `net.send(targetIP, port, payload, overridePin, reqId)` — Sends a structured `LUNA_NET` packet.
+* `net.dhcpClient(timeout, overridePin)` — Requests IP, netmask, gateway, and DNS lease via DHCP.
 
 ### Kernel ICMP Echo Responder:
-The Stage-2 kernel daemon loop directly intercepts `cee_message`, `cee_packet`, and `modem_message` events:
-* When a packet with `cmd == "PING"` arrives for the local host's IP address, the kernel automatically generates a `PONG` response packet.
-* Ping responses occur at the kernel level without requiring userland network daemons or SSH servers to be running.
-
+`startup.lua` handles `cee_message`, `cee_packet`, and `modem_message` in the background kernel loop (`_G._KERNEL_ICMP = true`) and automatically replies `PONG` to `PING` packets addressed to the local host IP.
