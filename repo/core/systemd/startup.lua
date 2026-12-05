@@ -1,36 +1,69 @@
--- Luna OS Multi-Display & Multi-TTY Workspace Subsystem (Hyprland Lua Architecture)
--- Supports modular config sourcing: source("/etc/conf/monitors.lua")
--- Supports declarative monitor layout: monitors = { { name = "...", dev = "...", tty = "...", scale = ... } }
--- Supports autostart commands: exec_once = { "..." }
--- Supports keybindings: bind = { { "MOD", "KEY", "cmd" } }
+-- Luna OS Unified Mirrored Display Subsystem
+-- Mirrors all console and system output simultaneously to the built-in screen and every unique monitor
 
-local devToTTY = {
-    ["system"] = "tty1",
-    ["/dev/system"] = "tty1",
-    ["builtin"] = "tty1",
-    ["/dev/keyboard0"] = "tty1",
-    ["keyboard0"] = "tty1"
-}
-local pinToTTY = {}
-local monitorToTTY = {}
-local ttyTerms = {}
-local ttyList = {}
-local activeTTY = "tty1"
-local ttyOwners = {}
 local coroTerms = {}
 local monitorList = {}
 
 local nativeTerm = term.native and term.native() or term.current()
+local mirrorTargets = { nativeTerm }
+
+local mirrorTerm = {}
+local mirrorWriteMethods = {
+    "write", "scroll", "setCursorPos", "setCursorBlink",
+    "clear", "clearLine", "setTextColour", "setTextColor",
+    "setBackgroundColour", "setBackgroundColor", "blit",
+    "setPaletteColour", "setPaletteColor"
+}
+local mirrorReadMethods = {
+    "getCursorPos", "getCursorBlink", "getSize",
+    "isColour", "isColor", "getTextColour", "getTextColor",
+    "getBackgroundColour", "getBackgroundColor",
+    "getPaletteColour", "getPaletteColor"
+}
+
+for _, m in ipairs(mirrorWriteMethods) do
+    mirrorTerm[m] = function(...)
+        for i = 1, #mirrorTargets do
+            local t = mirrorTargets[i]
+            if t and t[m] then
+                pcall(t[m], ...)
+            end
+        end
+    end
+end
+
+for _, m in ipairs(mirrorReadMethods) do
+    if m == "getSize" then
+        mirrorTerm.getSize = function()
+            local minW, minH = nil, nil
+            for i = 1, #mirrorTargets do
+                local t = mirrorTargets[i]
+                if t and t.getSize then
+                    local ok, w, h = pcall(t.getSize)
+                    if ok and w and h then
+                        if not minW or w < minW then minW = w end
+                        if not minH or h < minH then minH = h end
+                    end
+                end
+            end
+            if minW and minH then return minW, minH end
+            return nativeTerm.getSize()
+        end
+    else
+        mirrorTerm[m] = function(...)
+            local primary = mirrorTargets[1] or nativeTerm
+            if primary and primary[m] then
+                return primary[m](...)
+            end
+        end
+    end
+end
 
 local function getCoroTerm()
     local co = coroutine.running()
-    if not co then return nativeTerm end
+    if not co then return mirrorTerm end
     if coroTerms[co] then return coroTerms[co] end
-    local myTTY = ttyOwners[co]
-    if myTTY and ttyTerms[myTTY] then
-        return ttyTerms[myTTY]
-    end
-    return nativeTerm
+    return mirrorTerm
 end
 
 local vTerm = {}
@@ -46,8 +79,8 @@ for _, m in ipairs(termMethods) do
         local target = getCoroTerm()
         if target and target[m] then
             return target[m](...)
-        elseif nativeTerm and nativeTerm[m] then
-            return nativeTerm[m](...)
+        elseif mirrorTerm and mirrorTerm[m] then
+            return mirrorTerm[m](...)
         end
     end
 end
@@ -57,7 +90,11 @@ vTerm.redirect = function(target)
     local co = coroutine.running()
     local old = getCoroTerm()
     if co then
-        coroTerms[co] = target
+        if target == nil or target == vTerm or target == mirrorTerm then
+            coroTerms[co] = nil
+        else
+            coroTerms[co] = target
+        end
     end
     return old
 end
@@ -68,13 +105,8 @@ local origCoroCreate = coroutine.create
 coroutine.create = function(f)
     local parent = coroutine.running()
     local child = origCoroCreate(f)
-    if parent then
-        if ttyOwners[parent] then
-            ttyOwners[child] = ttyOwners[parent]
-        end
-        if coroTerms[parent] then
-            coroTerms[child] = coroTerms[parent]
-        end
+    if parent and coroTerms[parent] then
+        coroTerms[child] = coroTerms[parent]
     end
     return child
 end
@@ -142,12 +174,45 @@ local function resolveDev(devName)
     if devName == "/dev/terminal" or devName == "terminal" or devName == "/dev/console" or devName == "console" or devName == "builtin" or devName == "system" then
         return term.native and term.native() or term.current(), "terminal", false
     end
-    -- CEE signal port
-    local ceePin = devName:match("/dev/cee_pin_(%d+)") or devName:match("/dev/sig(%d+)") or devName:match("^sig(%d+)$")
-    if ceePin and _G.cee and _G.cee.getMonitors then
-        local ok, m = pcall(_G.cee.getMonitors, tonumber(ceePin))
+    -- CEE signal port and Data Hub monitors:
+    --   pin_2, pin_2#1, sig2, sig2:1                -> local pin 2 (all or screen #1)
+    --   pin_2_3, pin_2#1_3, sig2_3, sig2:1_3        -> hub id 3, pin 2 (all or screen #1)
+    local cleanCee = devName:gsub("^/dev/", "")
+    local hPin, hIdx, hHub = cleanCee:match("^pin_(%d+)#(%d+)_(%d+)$")
+    if not hPin then hPin, hIdx, hHub = cleanCee:match("^sig(%d+):(%d+)_(%d+)$") end
+    if not hPin then hPin, hIdx, hHub = cleanCee:match("^cee_signal_(%d+)_(%d+)_hub(%d+)$") end
+    if hPin and hIdx and hHub and _G.cee and _G.cee.getMonitors then
+        local ok, m = pcall(_G.cee.getMonitors, { tonumber(hHub), tonumber(hPin) }, tonumber(hIdx))
         if ok and m and m.write then
-            return m, "cee_signal_" .. ceePin, true
+            return m, "pin_" .. hPin .. "#" .. hIdx .. "_" .. hHub, true
+        end
+    end
+
+    local dPin, dHub = cleanCee:match("^pin_(%d+)_(%d+)$")
+    if not dPin then dPin, dHub = cleanCee:match("^sig(%d+)_(%d+)$") end
+    if dPin and dHub and _G.cee and _G.cee.getMonitors then
+        local ok, m = pcall(_G.cee.getMonitors, { tonumber(dHub), tonumber(dPin) })
+        if ok and m and m.write then
+            return m, "pin_" .. dPin .. "_" .. dHub, true
+        end
+    end
+
+    local ceePin, ceeIdx = cleanCee:match("^pin_(%d+)#(%d+)$")
+    if not ceePin then ceePin, ceeIdx = cleanCee:match("^cee_pin_(%d+)_(%d+)$") end
+    if not ceePin then ceePin, ceeIdx = cleanCee:match("^cee_signal_(%d+)_(%d+)$") end
+    if not ceePin then ceePin, ceeIdx = cleanCee:match("^sig(%d+):(%d+)$") end
+    if ceePin and ceeIdx and _G.cee and _G.cee.getMonitors then
+        local ok, m = pcall(_G.cee.getMonitors, tonumber(ceePin), tonumber(ceeIdx))
+        if ok and m and m.write then
+            return m, "pin_" .. ceePin .. "#" .. ceeIdx, true
+        end
+    end
+
+    local singlePin = cleanCee:match("^pin_(%d+)$") or cleanCee:match("^cee_pin_(%d+)$") or cleanCee:match("^sig(%d+)$") or cleanCee:match("^cee_signal_(%d+)$")
+    if singlePin and _G.cee and _G.cee.getMonitors then
+        local ok, m = pcall(_G.cee.getMonitors, tonumber(singlePin))
+        if ok and m and m.write then
+            return m, "pin_" .. singlePin, true
         end
     end
     -- Peripherals
@@ -179,43 +244,21 @@ local function resolveDev(devName)
     return nil, devName, false
 end
 
-local function findAllMonitors()
-    local mons = {}
-    local seen = {}
-    for _, name in ipairs(getSortedPeripheralNames()) do
-        local pType = peripheral.getType(name)
-        if pType == "ceemonitor" or pType == "monitor" then
-            local obj = peripheral.wrap(name)
-            if obj and not seen[name] then
-                seen[name] = true
-                table.insert(mons, { obj = obj, name = name, type = pType })
-            end
-        end
-    end
-    if _G.cee and _G.cee.getMonitors then
-        local maxPins = (_G.cee.getSignalCount and _G.cee.getSignalCount()) or 11
-        for pin = 1, maxPins do
-            local ok, m = pcall(_G.cee.getMonitors, pin)
-            if ok and m and m.getSize then
-                local name = "cee_signal_" .. pin
-                if not seen[name] then
-                    seen[name] = true
-                    table.insert(mons, { obj = m, name = name, pin = pin, type = "cee_signal" })
-                end
-            end
-        end
-    end
-    return mons
-end
-
 local function isSameMonitor(m1, m2)
     if not m1 or not m2 then return false end
     if m1 == m2 then return true end
     if type(m1) == "table" and type(m2) == "table" then
+        if m1.getSize and m2.getSize then
+            local okS1, w1, h1 = pcall(m1.getSize)
+            local okS2, w2, h2 = pcall(m2.getSize)
+            if okS1 and okS2 and (w1 ~= w2 or h1 ~= h2) then
+                return false
+            end
+        end
         if m1.getCursorPos and m2.getCursorPos and m1.setCursorPos then
             local ok1, x1, y1 = pcall(m1.getCursorPos)
             if ok1 and x1 and y1 then
-                local testX = (x1 == 99) and 98 or 99
+                local testX = (x1 == 1) and 2 or 1
                 pcall(m1.setCursorPos, testX, y1)
                 local ok2, x2, y2 = pcall(m2.getCursorPos)
                 pcall(m1.setCursorPos, x1, y1)
@@ -226,6 +269,80 @@ local function isSameMonitor(m1, m2)
         end
     end
     return false
+end
+
+local function findAllMonitors()
+    local mons = {}
+    local seen = {}
+    local function addUniqueMonitor(entry)
+        if not entry or not entry.obj then return false end
+        if seen[entry.name] then return false end
+        for _, existing in ipairs(mons) do
+            if isSameMonitor(existing.obj, entry.obj) then
+                return false
+            end
+        end
+        seen[entry.name] = true
+        table.insert(mons, entry)
+        return true
+    end
+
+    -- 1. Scan CEE Signal Port & Data Hubs FIRST so pin-connected monitors keep their pin identity
+    if _G.cee and _G.cee.getMonitors then
+        local function scanPinMonitors(pinArg, pinNum, hubId)
+            local ok, m = pcall(_G.cee.getMonitors, pinArg)
+            if ok and m and m.getSize then
+                local count = 1
+                if m.getCount then
+                    local okC, c = pcall(m.getCount)
+                    if okC and type(c) == "number" and c > 0 then count = c end
+                end
+                local hubSuffix = hubId and ("_" .. tostring(hubId)) or ""
+                if count > 1 then
+                    for idx = 1, count do
+                        local okSub, sub = pcall(_G.cee.getMonitors, pinArg, idx)
+                        if okSub and sub and sub.getSize then
+                            local name = "pin_" .. pinNum .. "#" .. idx .. hubSuffix
+                            addUniqueMonitor({ obj = sub, name = name, pin = pinNum, hub = hubId, index = idx, type = "cee_signal" })
+                        end
+                    end
+                else
+                    local name = "pin_" .. pinNum .. hubSuffix
+                    addUniqueMonitor({ obj = m, name = name, pin = pinNum, hub = hubId, type = "cee_signal" })
+                end
+            end
+        end
+
+        local maxPins = (_G.cee.getSignalCount and _G.cee.getSignalCount()) or 11
+        for pin = 1, maxPins do
+            scanPinMonitors(pin, pin, nil)
+        end
+
+        if _G.cee.listHubs then
+            local okH, hubs = pcall(_G.cee.listHubs)
+            if okH and type(hubs) == "table" then
+                for _, hub in ipairs(hubs) do
+                    local hId = type(hub) == "table" and (hub.id or hub.hubId)
+                    local hPins = (type(hub) == "table" and tonumber(hub.pins)) or 11
+                    if hId then
+                        for pin = 1, hPins do
+                            scanPinMonitors({ hId, pin }, pin, hId)
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 2. Scan standard CC/side/network peripherals (skipping monitors already discovered via CEE pins)
+    for _, name in ipairs(getSortedPeripheralNames()) do
+        local pType = peripheral.getType(name)
+        if pType == "ceemonitor" or pType == "monitor" then
+            local obj = peripheral.wrap(name)
+            addUniqueMonitor({ obj = obj, name = name, type = pType })
+        end
+    end
+    return mons
 end
 
 local function deduplicateMonitors(monList)
@@ -461,29 +578,28 @@ local function loadSystemConfig()
 end
 
 local systemConfig = nil
-local displayInitialized = false
+local systemConfig = nil
 
--- Multi-Monitor & Workspace Initializer (1 monitor = 1 TTY with individual resolution and command-based focus switching)
-local function initDisplay()
-    if displayInitialized then return end
-    displayInitialized = true
-
-    systemConfig = loadSystemConfig()
+-- Unified Mirrored Display Initializer (mirrors all output to built-in screen + every unique monitor)
+local function rebuildMirrorDisplay(clearScreens)
+    systemConfig = systemConfig or loadSystemConfig()
     local conf = systemConfig
 
-    local nativeTerm = term.native and term.native() or term.current()
-    ttyTerms = {}
+    mirrorTargets = {}
+    local function isAlreadyTarget(obj)
+        for _, existing in ipairs(mirrorTargets) do
+            if isSameMonitor(existing, obj) then
+                return true
+            end
+        end
+        return false
+    end
+
+    if nativeTerm then
+        table.insert(mirrorTargets, nativeTerm)
+    end
+
     monitorList = {}
-    devToTTY = {
-        ["system"] = "tty1",
-        ["/dev/system"] = "tty1",
-        ["builtin"] = "tty1",
-        ["terminal"] = "tty1",
-        ["/dev/terminal"] = "tty1",
-        ["console"] = "tty1",
-        ["/dev/console"] = "tty1",
-        ["1"] = "tty1"
-    }
     local devMonitors = {
         ["terminal"] = nativeTerm,
         ["/dev/terminal"] = nativeTerm,
@@ -491,184 +607,112 @@ local function initDisplay()
         ["/dev/console"] = nativeTerm
     }
 
-    local configuredObjects = {}
-    local ttyCounter = 1
+    local defaultScale = (conf.display and tonumber(conf.display.text_scale)) or nil
+    local monIdx = 0
 
-    -- 1. Load monitors from declarative configuration (monitors = { ... })
+    local function autoMonitorScale(mObj)
+        if not mObj or not mObj.setTextScale or not mObj.getSize then return 0.5 end
+        pcall(mObj.setTextScale, 1.0)
+        local ok, w1, h1 = pcall(mObj.getSize)
+        if not ok or not w1 or not h1 then return 0.5 end
+        -- Ensure every monitor keeps at least 65 columns so 51-col UIs and lsdev/dust never wrap
+        if w1 >= 130 and h1 >= 48 then return 2.0 end
+        if w1 >= 98  and h1 >= 36 then return 1.5 end
+        if w1 >= 65  and h1 >= 24 then return 1.0 end
+        return 0.5
+    end
+
+    local function registerMonitor(mObj, name, devPath, scaleVal, isBuiltin)
+        if not mObj then return end
+        if not isBuiltin and isAlreadyTarget(mObj) then return end
+
+        if not isBuiltin and mObj.setTextScale then
+            local s = scaleVal or defaultScale or autoMonitorScale(mObj)
+            if not s or s <= 0 then s = 0.5 end
+            pcall(mObj.setTextScale, s)
+        end
+        if clearScreens then
+            pcall(mObj.clear)
+            pcall(mObj.setCursorPos, 1, 1)
+        end
+        if not isAlreadyTarget(mObj) then
+            table.insert(mirrorTargets, mObj)
+        end
+
+        local monDev = devPath or ("/dev/mon" .. monIdx)
+        devMonitors["mon" .. monIdx] = mObj
+        devMonitors[monDev] = mObj
+        devMonitors["monitor" .. monIdx] = mObj
+        devMonitors["/dev/monitor" .. monIdx] = mObj
+
+        if name and name ~= "" then
+            devMonitors[name] = mObj
+            devMonitors["/dev/" .. name] = mObj
+        end
+
+        table.insert(monitorList, {
+            name = name or ("mon" .. monIdx),
+            dev = monDev,
+            obj = mObj
+        })
+        monIdx = monIdx + 1
+    end
+
+    -- 1. Configured monitors (apply custom text scales if provided)
     if type(conf.monitors) == "table" and #conf.monitors > 0 then
-        for idx, mCfg in ipairs(conf.monitors) do
+        for _, mCfg in ipairs(conf.monitors) do
             local mObj, devKey, supportsScale = resolveDev(mCfg.dev)
             if mObj then
-                local ttyName = "tty" .. ttyCounter
-                ttyCounter = ttyCounter + 1
-
                 local isBuiltin = (mCfg.builtin == true or mCfg.buildin == true)
                     or (mCfg.dev == "/dev/terminal" or mCfg.dev == "terminal" or mCfg.dev == "builtin" or mCfg.dev == "system")
-
-                -- Compute and apply individual text scale per monitor
-                if not isBuiltin and supportsScale and mObj.setTextScale then
-                    local scale = mCfg.scale
-                    if not scale and (mCfg.blocks or mCfg.width or mCfg.height) then
-                        scale = calcScale(mCfg.blocks, mCfg.width, mCfg.height)
-                    end
-                    if not scale then
-                        if mObj.getSize then
-                            pcall(mObj.setTextScale, 1.0)
-                            local w, h = mObj.getSize()
-                            if w and h then
-                                scale = calcScale(math.ceil(w / 7), math.ceil(w / 7), math.ceil(h / 5))
-                            end
-                        end
-                    end
-                    if not scale or scale <= 0 then scale = 0.5 end
-                    pcall(mObj.setTextScale, scale)
+                local scale = mCfg.scale
+                if not isBuiltin and supportsScale and not scale and (mCfg.blocks or mCfg.width or mCfg.height) then
+                    scale = calcScale(mCfg.blocks, mCfg.width, mCfg.height)
                 end
-                pcall(mObj.clear)
-                pcall(mObj.setCursorPos, 1, 1)
-
-                ttyTerms[ttyName] = mObj
-                configuredObjects[mObj] = true
-
-                local monIdx = idx - 1
-                local monDev = "/dev/mon" .. monIdx
-                devMonitors["mon" .. monIdx] = mObj
-                devMonitors[monDev] = mObj
-                devMonitors["monitor" .. monIdx] = mObj
-                devMonitors["/dev/monitor" .. monIdx] = mObj
-
-                devToTTY[monDev] = ttyName
-                devToTTY["mon" .. monIdx] = ttyName
-                devToTTY["/dev/monitor" .. monIdx] = ttyName
-                devToTTY["monitor" .. monIdx] = ttyName
-                devToTTY[tostring(monIdx)] = ttyName
-                devToTTY[tostring(ttyCounter - 1)] = ttyName
-
-                if mCfg.name and mCfg.name ~= "" then
-                    devMonitors[mCfg.name] = mObj
-                    devMonitors["/dev/" .. mCfg.name] = mObj
-                    devToTTY[mCfg.name] = ttyName
-                    devToTTY["/dev/" .. mCfg.name] = ttyName
-                end
+                registerMonitor(mObj, mCfg.name or devKey, mCfg.dev, scale, isBuiltin)
                 if devKey then
                     devMonitors[devKey] = mObj
                     devMonitors["/dev/" .. devKey] = mObj
-                    devToTTY[devKey] = ttyName
-                    devToTTY["/dev/" .. devKey] = ttyName
                 end
-                if mCfg.dev then
-                    local clean = mCfg.dev:gsub("^/dev/", "")
-                    devMonitors[clean] = mObj
-                    devMonitors[mCfg.dev] = mObj
-                    devToTTY[clean] = ttyName
-                    devToTTY[mCfg.dev] = ttyName
-                end
-
-                table.insert(monitorList, {
-                    name = mCfg.name or ("mon" .. monIdx),
-                    dev = mCfg.dev or monDev,
-                    tty = ttyName,
-                    obj = mObj
-                })
             end
         end
     end
 
-    -- 2. Auto-discover any attached monitors (any count N >= 1) not in config
+    -- 2. Auto-discover all remaining connected monitors (deduplicated)
     local discovered = findAllMonitors()
     for _, item in ipairs(discovered) do
-        local mObj = item.obj
-        if mObj and not configuredObjects[mObj] then
-            local ttyName = "tty" .. ttyCounter
-            ttyCounter = ttyCounter + 1
-
-            if mObj.setTextScale then pcall(mObj.setTextScale, 0.5) end
-            pcall(mObj.clear)
-            pcall(mObj.setCursorPos, 1, 1)
-
-            ttyTerms[ttyName] = mObj
-            configuredObjects[mObj] = true
-
-            local autoIdx = ttyCounter - 1
-            local devKey = item.name or ("mon" .. autoIdx)
-            local monDev = "/dev/" .. devKey
-            devMonitors[devKey] = mObj
-            devMonitors[monDev] = mObj
-            devToTTY[devKey] = ttyName
-            devToTTY[monDev] = ttyName
-            devToTTY[tostring(autoIdx)] = ttyName
-
-            table.insert(monitorList, {
-                name = devKey,
-                dev = monDev,
-                tty = ttyName,
-                obj = mObj
-            })
+        if item.obj and not isAlreadyTarget(item.obj) then
+            registerMonitor(item.obj, item.name, "/dev/mon" .. monIdx, defaultScale, false)
+            if item.name then
+                devMonitors[item.name] = item.obj
+                devMonitors["/dev/" .. item.name] = item.obj
+            end
         end
     end
 
-    -- If tty1 is not assigned, bind chassis terminal to tty1
-    if not ttyTerms["tty1"] then
-        ttyTerms["tty1"] = nativeTerm
-        table.insert(monitorList, 1, {
+    if #monitorList == 0 then
+        table.insert(monitorList, {
             name = "main",
             dev = "/dev/terminal",
-            tty = "tty1",
             obj = nativeTerm
         })
     end
 
     _G._DEVICE_MONITORS = devMonitors
-    _G._TTY_TERMS = ttyTerms
     _G._MONITOR_LIST = monitorList
-    _G._DEV_TO_TTY = devToTTY
-    activeTTY = "tty1"
-    _G.ACTIVE_TTY = activeTTY
+    _G.DUAL_TERM = mirrorTerm
 end
 
-_G.setFocus = function(target)
-    if not target then return false, "No target specified" end
-    local s = tostring(target):gsub("/+$", "")
-    local devMap = _G._DEV_TO_TTY or devToTTY
-    local tty = devMap[s] or devMap["/dev/" .. s] or devMap[s:gsub("^/dev/", "")]
-    if not tty then
-        local num = tonumber(s:match("%d+"))
-        if num and devMap[tostring(num)] then
-            tty = devMap[tostring(num)]
-        elseif num and ttyTerms["tty" .. num] then
-            tty = "tty" .. num
-        end
-    end
-    if tty and ttyTerms[tty] then
-        activeTTY = tty
-        _G.ACTIVE_TTY = tty
-        return true, tty
-    end
-    return false, "Device or monitor not found: " .. tostring(target)
+local function initDisplay()
+    systemConfig = loadSystemConfig()
+    rebuildMirrorDisplay(false)
 end
 
-_G.getFocus = function()
-    return activeTTY or "tty1"
-end
-
--- Primary Console Boot Setup (Stays strictly on chassis screen)
-local nativeTerm = term.native and term.native() or term.current()
-term.redirect(nativeTerm)
-nativeTerm.clear()
-nativeTerm.setCursorPos(1, 1)
-
-ttyTerms["tty1"] = nativeTerm
-activeTTY = "tty1"
-_G._TTY_TERMS = ttyTerms
-_G.DUAL_TERM = nativeTerm
-
--- Quiet standby for external monitors during boot
-local initialExtMons = findAllMonitors()
-for _, ext in ipairs(initialExtMons) do
-    if ext.obj and ext.obj.clear then
-        pcall(ext.obj.clear)
-        pcall(ext.obj.setCursorBlink, false)
-    end
-end
+-- Primary Console Boot Setup (Mirrored immediately to built-in screen and all monitors)
+rebuildMirrorDisplay(true)
+term.redirect(mirrorTerm)
+mirrorTerm.clear()
+mirrorTerm.setCursorPos(1, 1)
 
 local function logBootSection(text)
     if term.isColor() then
@@ -737,7 +781,9 @@ logBootSection("Starting Power-On Self-Test (POST)...")
 -- 1. Hardware checks
 local termW, termH = term.getSize()
 local isColor = term.isColor()
-local devLabel = isExternalMonitor and "Dual Display (Computer + CEE Monitor)" or (isColor and "Color display" or "Monochrome")
+local devLabel = (#mirrorTargets > 1)
+    and string.format("Mirrored Display (%d screens)", #mirrorTargets)
+    or (isColor and "Color display" or "Monochrome")
 logBootOk(string.format("Terminal: %s (%dx%d)", devLabel, termW, termH))
 for _, warnMsg in ipairs(bootConfigWarnings) do
     logBootWarn(warnMsg)
@@ -802,11 +848,15 @@ local SYS = {
     WRITE       = 4,
     OPEN        = 5,
     CLOSE       = 6,
+    WAIT        = 7,
+    CHDIR       = 12,
     GETPID      = 20,
     SETUID      = 23,
     GETUID      = 24,
     SYNC        = 36,
     KILL        = 37,
+    PIPE        = 42,
+    DUP2        = 63,
     GETPPID     = 64,
     REBOOT      = 88,
     POWEROFF    = 89,
@@ -822,8 +872,9 @@ local SYS = {
     DEVLIST     = 170,
     GETHOME     = 180,
     GETCONFIG   = 181,
-    GETTTY      = 190,
-    SETTTY      = 191
+    GETENV      = 182,
+    SETENV      = 183,
+    GETCWD      = 184
 }
 _G.SYS = SYS
 
@@ -836,16 +887,120 @@ local ERRNO = {
 }
 _G.ERRNO = ERRNO
 
+local function cloneTable(src)
+    local dst = {}
+    if type(src) == "table" then
+        for k, v in pairs(src) do dst[k] = v end
+    end
+    return dst
+end
+
+local defaultEnv = {
+    PATH  = "/usr/bin/core:/usr/bin/extra:/usr/bin/server:/usr/bin:/",
+    SHELL = "/usr/bin/core/sh",
+    HOME  = "/",
+    USER  = "root",
+    PWD   = "/",
+    ["?"] = "0"
+}
+
+local nextPipeId = 1
+
+local function retainFd(desc)
+    if not desc then return nil end
+    if desc.kind == "pipe" and desc.pipe then
+        if desc.dir == "w" then
+            desc.pipe.writers = (desc.pipe.writers or 0) + 1
+        elseif desc.dir == "r" then
+            desc.pipe.readers = (desc.pipe.readers or 0) + 1
+        end
+    elseif desc.kind == "file" then
+        desc.refs = (desc.refs or 1) + 1
+    end
+    return desc
+end
+
+local function closeFdDesc(desc)
+    if not desc then return end
+    if desc.kind == "pipe" and desc.pipe then
+        local p = desc.pipe
+        if desc.dir == "w" then
+            p.writers = math.max(0, (p.writers or 1) - 1)
+            if p.writers == 0 and not p.closedWrite then
+                p.closedWrite = true
+                if os and os.queueEvent then os.queueEvent("pipe_close", p.id) end
+            end
+        elseif desc.dir == "r" then
+            p.readers = math.max(0, (p.readers or 1) - 1)
+        end
+    elseif desc.kind == "file" and desc.handle then
+        desc.refs = (desc.refs or 1) - 1
+        if desc.refs <= 0 then
+            pcall(desc.handle.close)
+            desc.handle = nil
+        end
+    end
+end
+
+local function createDefaultFds()
+    return {
+        [0] = { kind = "tty" },
+        [1] = { kind = "tty" },
+        [2] = { kind = "tty" }
+    }
+end
+
+local function cloneFds(src)
+    if type(src) ~= "table" then return createDefaultFds() end
+    local dst = {}
+    for fd, desc in pairs(src) do
+        dst[fd] = retainFd(desc)
+    end
+    if not dst[0] then dst[0] = { kind = "tty" } end
+    if not dst[1] then dst[1] = { kind = "tty" } end
+    if not dst[2] then dst[2] = { kind = "tty" } end
+    return dst
+end
+
+local function allocFd(proc, desc)
+    proc.fds = proc.fds or createDefaultFds()
+    local fd = 3
+    while proc.fds[fd] ~= nil do
+        fd = fd + 1
+    end
+    proc.fds[fd] = desc
+    return fd
+end
+
 local procs = {
-    { pid = 1, ppid = 0, user = "root", name = "systemd",    cmd = "/usr/bin/core/systemd", state = "S", startTime = 0 },
-    { pid = 2, ppid = 1, user = "root", name = "luna-shell", cmd = "/usr/bin/core/shell",   state = "R", startTime = os.clock() }
+    { pid = 1, ppid = 0, user = "root", name = "systemd",    cmd = "/usr/bin/core/systemd", state = "S", startTime = 0,          cwd = "/", env = cloneTable(defaultEnv), fds = createDefaultFds(), exitCode = nil },
+    { pid = 2, ppid = 1, user = "root", name = "luna-shell", cmd = "/usr/bin/core/shell",   state = "R", startTime = os.clock(), cwd = "/", env = cloneTable(defaultEnv), fds = createDefaultFds(), exitCode = nil }
 }
 local nextPid = 3
+local coroToPid = setmetatable({}, { __mode = "k" })
+local procThreads = {}
 
 local proc_mgr = {}
+function proc_mgr.get(pid)
+    for _, p in ipairs(procs) do
+        if p.pid == pid then return p end
+    end
+    return nil
+end
+
+function proc_mgr.current()
+    local co = coroutine.running()
+    local pid = co and coroToPid[co]
+    if pid then
+        local p = proc_mgr.get(pid)
+        if p then return p end
+    end
+    return procs[2] or procs[1]
+end
+
 function proc_mgr.list()
     for _, p in ipairs(procs) do
-        if p.pid == 3 then p.user = _G.CURRENT_USER or "root" end
+        if p.pid == 2 or p.pid == 3 then p.user = _G.CURRENT_USER or p.user or "root" end
     end
     local copy = {}
     for i, p in ipairs(procs) do
@@ -856,46 +1011,133 @@ function proc_mgr.list()
             name = p.name,
             cmd = p.cmd,
             state = p.state,
+            cwd = p.cwd,
+            exitCode = p.exitCode,
             startTime = p.startTime
         }
     end
     return copy
 end
 
-function proc_mgr.spawn(name, cmd, user, ppid)
+local function finishProcess(entry, code)
+    if not entry or entry.state == "Z" then return end
+    if entry.fds then
+        for fd, desc in pairs(entry.fds) do
+            closeFdDesc(desc)
+            entry.fds[fd] = nil
+        end
+    end
+    entry.exitCode = tonumber(code) or 0
+    entry.state = "Z"
+    entry.co = nil
+    if os and os.queueEvent then
+        os.queueEvent("process_exit", entry.pid, entry.exitCode)
+    end
+end
+
+function proc_mgr.spawn(name, cmd, user, ppid, opts)
+    opts = opts or {}
+    local parent = proc_mgr.current()
     local pid = nextPid
     nextPid = nextPid + 1
+
+    local childEnv = cloneTable(opts.env or (parent and parent.env) or defaultEnv)
+    local childUser = user or _G.CURRENT_USER or (parent and parent.user) or "root"
+    local childCwd = opts.cwd or (parent and parent.cwd) or "/"
+    local childFds = opts.fds and cloneFds(opts.fds) or cloneFds(parent and parent.fds)
+    childEnv.USER = childUser
+    childEnv.PWD = childCwd
+
     local entry = {
         pid = pid,
-        ppid = ppid or 3,
-        user = user or _G.CURRENT_USER or "root",
+        ppid = ppid or (parent and parent.pid) or 2,
+        user = childUser,
         name = name or "unknown",
         cmd = cmd or name or "unknown",
         state = "R",
-        startTime = os.clock()
+        cwd = childCwd,
+        env = childEnv,
+        fds = childFds,
+        exitCode = nil,
+        startTime = os.clock(),
+        co = nil
     }
     table.insert(procs, entry)
+
+    if type(opts.fn) == "function" then
+        local fn = opts.fn
+        local co = coroutine.create(function()
+            local ok, res = pcall(fn)
+            if not ok then
+                if type(res) == "table" and res._LUNA_EXIT then
+                    finishProcess(entry, res.code)
+                else
+                    if printError then pcall(printError, tostring(res)) end
+                    finishProcess(entry, 1)
+                end
+            else
+                finishProcess(entry, entry.exitCode or 0)
+            end
+        end)
+        entry.co = co
+        coroToPid[co] = pid
+        local okR, resR = coroutine.resume(co)
+        if not okR then
+            if printError then pcall(printError, tostring(resR)) end
+            finishProcess(entry, 1)
+        elseif coroutine.status(co) == "dead" then
+            finishProcess(entry, entry.exitCode or 0)
+        else
+            entry.filter = resR
+            table.insert(procThreads, entry)
+        end
+    end
+
     return pid
+end
+
+function proc_mgr.wait(pid)
+    local p = proc_mgr.get(pid)
+    if not p then return nil, "No such process" end
+    while p.state ~= "Z" do
+        local ev, evPid = os.pullEvent("process_exit")
+        if ev == "process_exit" and evPid == pid then
+            break
+        end
+    end
+    local code = p.exitCode or 0
+    for idx, item in ipairs(procs) do
+        if item.pid == pid then
+            table.remove(procs, idx)
+            break
+        end
+    end
+    local parent = proc_mgr.current()
+    if parent and parent.env then
+        parent.env["?"] = tostring(code)
+    end
+    return code
 end
 
 function proc_mgr.kill(pid, sig)
     if pid == 1 then
         return false, "Cannot kill init (PID 1)"
     end
+    sig = tonumber(sig) or 15
     for idx, p in ipairs(procs) do
         if p.pid == pid then
-            table.remove(procs, idx)
+            if p.co and p.state ~= "Z" then
+                finishProcess(p, 128 + sig)
+                if sig == 9 then
+                    table.remove(procs, idx)
+                end
+            else
+                table.remove(procs, idx)
+            end
             return true
         end
     end
     return false, "No such process"
-end
-
-function proc_mgr.get(pid)
-    for _, p in ipairs(procs) do
-        if p.pid == pid then return p end
-    end
-    return nil
 end
 
 local function getHostnameInternal()
@@ -907,10 +1149,28 @@ end
 local syscall_table = {}
 
 syscall_table[SYS.EXIT] = function(callerUser, code)
-    return 0
+    local exitCode = tonumber(code) or 0
+    local p = proc_mgr.current()
+    local co = coroutine.running()
+    if p and co and coroToPid[co] == p.pid then
+        p.exitCode = exitCode
+        error({ _LUNA_EXIT = true, code = exitCode }, 0)
+    end
+    return exitCode
 end
 
-syscall_table[SYS.SPAWN] = function(callerUser, name, cmd, targetUser, ppid)
+syscall_table[SYS.WAIT] = function(callerUser, pid)
+    if not pid or type(pid) ~= "number" then
+        return nil, ERRNO.EINVAL.msg, ERRNO.EINVAL.code
+    end
+    local code, err = proc_mgr.wait(pid)
+    if code == nil then
+        return nil, err or ERRNO.ESRCH.msg, ERRNO.ESRCH.code
+    end
+    return code
+end
+
+syscall_table[SYS.SPAWN] = function(callerUser, name, cmd, targetUser, ppid, opts)
     if not name or type(name) ~= "string" then
         return nil, ERRNO.EINVAL.msg, ERRNO.EINVAL.code
     end
@@ -921,16 +1181,209 @@ syscall_table[SYS.SPAWN] = function(callerUser, name, cmd, targetUser, ppid)
         end
         procUser = targetUser
     end
-    local pid = proc_mgr.spawn(name, cmd, procUser, ppid)
+    local pid = proc_mgr.spawn(name, cmd, procUser, ppid, opts)
     return pid
 end
 
 syscall_table[SYS.GETPID] = function(callerUser)
-    return 3
+    local p = proc_mgr.current()
+    return p and p.pid or 2
 end
 
 syscall_table[SYS.GETPPID] = function(callerUser)
-    return 1
+    local p = proc_mgr.current()
+    return p and p.ppid or 1
+end
+
+syscall_table[SYS.GETENV] = function(callerUser, key)
+    local p = proc_mgr.current()
+    if not p or not p.env then return nil end
+    if key == nil then return cloneTable(p.env) end
+    return p.env[tostring(key)]
+end
+
+syscall_table[SYS.SETENV] = function(callerUser, key, val)
+    if not key then return nil, ERRNO.EINVAL.msg, ERRNO.EINVAL.code end
+    local p = proc_mgr.current()
+    if not p then return nil, ERRNO.ESRCH.msg, ERRNO.ESRCH.code end
+    p.env = p.env or {}
+    p.env[tostring(key)] = val and tostring(val) or nil
+    return 0
+end
+
+syscall_table[SYS.GETCWD] = function(callerUser)
+    local p = proc_mgr.current()
+    return (p and p.cwd) or "/"
+end
+
+syscall_table[SYS.CHDIR] = function(callerUser, newPath)
+    if not newPath or type(newPath) ~= "string" then
+        return nil, ERRNO.EINVAL.msg, ERRNO.EINVAL.code
+    end
+    local clean = fs.combine("", newPath)
+    local target = (clean == "") and "/" or ("/" .. clean)
+    if not fs.exists(target) or not fs.isDir(target) then
+        return nil, ERRNO.ENOENT.msg, ERRNO.ENOENT.code
+    end
+    local p = proc_mgr.current()
+    if p then
+        p.cwd = target
+        if p.env then p.env.PWD = target end
+    end
+    return 0
+end
+
+syscall_table[SYS.OPEN] = function(callerUser, path, mode)
+    if not path or type(path) ~= "string" then
+        return nil, ERRNO.EINVAL.msg, ERRNO.EINVAL.code
+    end
+    mode = mode or "r"
+    local p = proc_mgr.current()
+    local h, err = fs.open(path, mode)
+    if not h then
+        return nil, err or ERRNO.ENOENT.msg, ERRNO.ENOENT.code
+    end
+    local fd = allocFd(p, { kind = "file", handle = h, mode = mode, refs = 1 })
+    return fd
+end
+
+syscall_table[SYS.CLOSE] = function(callerUser, fd)
+    fd = tonumber(fd)
+    if not fd then return nil, ERRNO.EINVAL.msg, ERRNO.EINVAL.code end
+    local p = proc_mgr.current()
+    if not p or not p.fds or not p.fds[fd] then
+        return nil, ERRNO.EINVAL.msg, ERRNO.EINVAL.code
+    end
+    closeFdDesc(p.fds[fd])
+    p.fds[fd] = nil
+    return 0
+end
+
+syscall_table[SYS.PIPE] = function(callerUser)
+    local p = proc_mgr.current()
+    local pipeObj = {
+        id = nextPipeId,
+        buf = "",
+        writers = 1,
+        readers = 1,
+        closedWrite = false
+    }
+    nextPipeId = nextPipeId + 1
+    local rFd = allocFd(p, { kind = "pipe", dir = "r", pipe = pipeObj })
+    local wFd = allocFd(p, { kind = "pipe", dir = "w", pipe = pipeObj })
+    return rFd, wFd
+end
+
+syscall_table[SYS.DUP2] = function(callerUser, oldFd, newFd)
+    oldFd = tonumber(oldFd)
+    newFd = tonumber(newFd)
+    if not oldFd or not newFd or newFd < 0 then
+        return nil, ERRNO.EINVAL.msg, ERRNO.EINVAL.code
+    end
+    local p = proc_mgr.current()
+    if not p or not p.fds or not p.fds[oldFd] then
+        return nil, ERRNO.EINVAL.msg, ERRNO.EINVAL.code
+    end
+    if oldFd == newFd then return newFd end
+    if p.fds[newFd] then
+        closeFdDesc(p.fds[newFd])
+    end
+    p.fds[newFd] = retainFd(p.fds[oldFd])
+    return newFd
+end
+
+syscall_table[SYS.READ] = function(callerUser, fd, count)
+    fd = tonumber(fd) or 0
+    local p = proc_mgr.current()
+    local desc = p and p.fds and p.fds[fd]
+    if not desc then return nil, ERRNO.EINVAL.msg, ERRNO.EINVAL.code end
+
+    if desc.kind == "tty" then
+        if read then return read() end
+        return nil
+    elseif desc.kind == "file" and desc.handle then
+        if count == "*l" or count == "l" then
+            return desc.handle.readLine and desc.handle.readLine() or nil
+        elseif count == "*a" or count == "a" then
+            return desc.handle.readAll and desc.handle.readAll() or nil
+        elseif type(count) == "number" then
+            return desc.handle.read and desc.handle.read(count) or nil
+        else
+            return desc.handle.readLine and desc.handle.readLine() or (desc.handle.readAll and desc.handle.readAll())
+        end
+    elseif desc.kind == "pipe" and desc.pipe then
+        local pipeObj = desc.pipe
+        while #pipeObj.buf == 0 do
+            if pipeObj.closedWrite then
+                return nil
+            end
+            os.pullEvent()
+        end
+        if count == "*l" or count == "l" then
+            local nl = pipeObj.buf:find("\n", 1, true)
+            if nl then
+                local line = pipeObj.buf:sub(1, nl - 1)
+                pipeObj.buf = pipeObj.buf:sub(nl + 1)
+                return line
+            elseif pipeObj.closedWrite then
+                local line = pipeObj.buf
+                pipeObj.buf = ""
+                return line
+            else
+                -- Wait for newline or EOF
+                while not pipeObj.buf:find("\n", 1, true) and not pipeObj.closedWrite do
+                    os.pullEvent()
+                end
+                local nl2 = pipeObj.buf:find("\n", 1, true)
+                if nl2 then
+                    local line = pipeObj.buf:sub(1, nl2 - 1)
+                    pipeObj.buf = pipeObj.buf:sub(nl2 + 1)
+                    return line
+                end
+                local line = pipeObj.buf
+                pipeObj.buf = ""
+                return (#line > 0) and line or nil
+            end
+        elseif type(count) == "number" and count > 0 then
+            local chunk = pipeObj.buf:sub(1, count)
+            pipeObj.buf = pipeObj.buf:sub(count + 1)
+            return chunk
+        else
+            local chunk = pipeObj.buf
+            pipeObj.buf = ""
+            return chunk
+        end
+    end
+    return nil
+end
+
+syscall_table[SYS.WRITE] = function(callerUser, fd, data)
+    fd = tonumber(fd) or 1
+    local str = tostring(data or "")
+    local p = proc_mgr.current()
+    local desc = p and p.fds and p.fds[fd]
+    if not desc then return nil, ERRNO.EINVAL.msg, ERRNO.EINVAL.code end
+
+    if desc.kind == "tty" then
+        if _G._ORIG_WRITE then
+            _G._ORIG_WRITE(str)
+        elseif term and term.write then
+            term.write(str)
+        end
+        return #str
+    elseif desc.kind == "file" and desc.handle then
+        if desc.handle.write then desc.handle.write(str) end
+        return #str
+    elseif desc.kind == "pipe" and desc.pipe then
+        local pipeObj = desc.pipe
+        if pipeObj.closedWrite then return nil, "Broken pipe", ERRNO.EPERM.code end
+        pipeObj.buf = pipeObj.buf .. str
+        if os and os.queueEvent then
+            os.queueEvent("pipe_data", pipeObj.id)
+        end
+        return #str
+    end
+    return 0
 end
 
 syscall_table[SYS.KILL] = function(callerUser, pid, sig)
@@ -1026,21 +1479,6 @@ syscall_table[SYS.GETCONFIG] = function(callerUser, appName, targetUser)
     return configBase
 end
 
-syscall_table[SYS.GETTTY] = function(callerUser)
-    return activeTTY or "tty1"
-end
-
-syscall_table[SYS.SETTTY] = function(callerUser, targetTTY)
-    if not targetTTY or type(targetTTY) ~= "string" then
-        return nil, ERRNO.EINVAL.msg, ERRNO.EINVAL.code
-    end
-    if not ttyTerms[targetTTY] then
-        return nil, "No such TTY: " .. targetTTY, ERRNO.ENOENT.code
-    end
-    activeTTY = targetTTY
-    return 0
-end
-
 syscall_table[SYS.SYNC] = function(callerUser)
     if _G.logBootOk then
         _G.logBootOk("VFS: Synchronized all memory buffers to storage.")
@@ -1122,7 +1560,12 @@ syscall_table[SYS.USERDEL] = function(callerUser, username, removeHome)
     return 0
 end
 
+local cachedDevList = nil
+
 syscall_table[SYS.DEVLIST] = function(callerUser)
+    if cachedDevList then
+        return cachedDevList
+    end
     local devList = {}
 
     -- 1. Storage
@@ -1130,8 +1573,8 @@ syscall_table[SYS.DEVLIST] = function(callerUser)
         dev = "/dev/raid0",
         bus = "mem",
         type = "storage",
-        interface = "RAID-0 Block",
-        status = string.format("ONLINE (%d modules)", #(_G.RAID_DRIVES or {})),
+        interface = string.format("RAID-0 (%d)", #(_G.RAID_DRIVES or {})),
+        status = "ONLINE",
         methods = { "read", "write", "seek" }
     })
     table.insert(devList, {
@@ -1143,17 +1586,166 @@ syscall_table[SYS.DEVLIST] = function(callerUser)
         methods = { "read", "write" }
     })
 
-    -- 2. Standard Peripherals (deterministic sorting across reboots)
+    -- 2. CEE Signal Port & CEE Data Hubs FIRST (so CEE pin devices report bus="cee" and interface="pin_X" instead of virtual sides)
     local SIDES = { top = true, bottom = true, left = true, right = true, front = true, back = true }
     local typeCounts = {}
+    local seenMonObjs = {}
+    local ceeSpeakerCount = 0
+
+    local function appendCeePinDevices(pinArg, pinNum, hubId)
+        local hubSuffix = hubId and ("_" .. tostring(hubId)) or ""
+        if _G.cee.getMonitors then
+            local ok, m = pcall(_G.cee.getMonitors, pinArg)
+            if ok and m and m.getSize then
+                local count = 1
+                if m.getCount then
+                    local okC, c = pcall(m.getCount)
+                    if okC and type(c) == "number" and c > 0 then count = c end
+                end
+                for subIdx = 1, count do
+                    local subObj = m
+                    if count > 1 then
+                        local okSub, sub = pcall(_G.cee.getMonitors, pinArg, subIdx)
+                        subObj = (okSub and sub and sub.getSize) and sub or nil
+                    end
+                    if subObj then
+                        local isDup = false
+                        for _, existing in ipairs(seenMonObjs) do
+                            if isSameMonitor(existing, subObj) then
+                                isDup = true
+                                break
+                            end
+                        end
+                        if not isDup then
+                            table.insert(seenMonObjs, subObj)
+                            typeCounts["ceemonitor"] = (typeCounts["ceemonitor"] or 0) + 1
+                            local idx = typeCounts["ceemonitor"] - 1
+                            local iface = (count > 1)
+                                and ("pin_" .. pinNum .. "#" .. subIdx .. hubSuffix)
+                                or ("pin_" .. pinNum .. hubSuffix)
+                            table.insert(devList, {
+                                dev = "/dev/mon" .. idx,
+                                bus = "cee",
+                                type = "ceemonitor",
+                                interface = iface,
+                                pin = pinNum,
+                                hub = hubId,
+                                status = "READY",
+                                methods = { "getSize", "write", "setCursorPos", "clear", "blit", "setTextScale" }
+                            })
+                        end
+                    end
+                end
+            end
+        end
+        if _G.cee.getSpeakers then
+            local okS, spk = pcall(_G.cee.getSpeakers, pinArg)
+            if okS and spk then
+                local sCount = 1
+                if spk.getCount then
+                    local okC, c = pcall(spk.getCount)
+                    if okC and type(c) == "number" and c > 0 then sCount = c end
+                end
+                for subIdx = 1, sCount do
+                    ceeSpeakerCount = ceeSpeakerCount + 1
+                    typeCounts["cee_speaker"] = (typeCounts["cee_speaker"] or 0) + 1
+                    local idx = typeCounts["cee_speaker"] - 1
+                    local iface = (sCount > 1)
+                        and ("pin_" .. pinNum .. "#" .. subIdx .. hubSuffix)
+                        or ("pin_" .. pinNum .. hubSuffix)
+                    table.insert(devList, {
+                        dev = "/dev/speaker" .. idx,
+                        bus = "cee",
+                        type = "cee_speaker",
+                        interface = iface,
+                        pin = pinNum,
+                        hub = hubId,
+                        status = "READY",
+                        methods = { "playAudio", "playNote", "playSound", "stop" }
+                    })
+                end
+            end
+        end
+    end
+
+    if _G.cee then
+        local maxPins = (_G.cee.getSignalCount and _G.cee.getSignalCount()) or 11
+        for pin = 1, maxPins do
+            appendCeePinDevices(pin, pin, nil)
+            table.insert(devList, {
+                dev = "/dev/sig" .. pin,
+                bus = "cee",
+                type = "signal_port",
+                interface = "pin_" .. pin,
+                pin = pin,
+                status = "ONLINE",
+                methods = { "read", "write", "send" }
+            })
+        end
+    end
+
+    -- 3. CEE Data Hubs (via cee.listHubs API)
+    if _G.cee and _G.cee.listHubs then
+        local ok, hubs = pcall(_G.cee.listHubs)
+        if ok and type(hubs) == "table" then
+            for idx, hub in ipairs(hubs) do
+                local hId = (type(hub) == "table" and (hub.id or hub.hubId)) or tostring(hub)
+                local hPins = (type(hub) == "table" and tonumber(hub.pins)) or 11
+                local status = "ONLINE"
+                if type(hub) == "table" and (hub.isPowered == false or hub.powered == false) then
+                    status = "NO_POWER"
+                end
+                table.insert(devList, {
+                    dev = "/dev/hub" .. (idx - 1),
+                    bus = "cee",
+                    type = "data_hub",
+                    interface = "hub_" .. tostring(hId),
+                    hub = tonumber(hId),
+                    status = status,
+                    methods = { "claimHubPin", "releaseHubPin", "hubSendPeers", "listHubClaims", "hubInfo" }
+                })
+                if tonumber(hId) then
+                    for pin = 1, hPins do
+                        appendCeePinDevices({ tonumber(hId), pin }, pin, tonumber(hId))
+                    end
+                end
+            end
+        end
+    end
+
+    -- 4. Standard Peripherals (skipping virtual side duplicates of CEE pin devices)
     for _, name in ipairs(getSortedPeripheralNames()) do
-            local pType = peripheral.getType(name) or "device"
-            typeCounts[pType] = (typeCounts[pType] or 0) + 1
-            local idx = typeCounts[pType] - 1
+        local pType = peripheral.getType(name) or "device"
+        local isSide = SIDES[name] == true
+        local skip = false
+
+        if pType == "monitor" or pType == "ceemonitor" then
+            local wrapped = peripheral.wrap(name)
+            if wrapped then
+                for _, existing in ipairs(seenMonObjs) do
+                    if isSameMonitor(existing, wrapped) then
+                        skip = true
+                        break
+                    end
+                end
+                if not skip then
+                    table.insert(seenMonObjs, wrapped)
+                end
+            end
+        elseif isSide and (pType == "speaker" or pType == "cee_speaker") and ceeSpeakerCount > 0 then
+            ceeSpeakerCount = ceeSpeakerCount - 1
+            skip = true
+        end
+
+        if not skip then
+            local countKey = (pType == "monitor" or pType == "ceemonitor") and "ceemonitor"
+                or ((pType == "speaker" or pType == "cee_speaker") and "cee_speaker" or pType)
+            typeCounts[countKey] = (typeCounts[countKey] or 0) + 1
+            local idx = typeCounts[countKey] - 1
             local devName = pType .. idx
-            if pType == "monitor" or pType == "ceemonitor" then
+            if countKey == "ceemonitor" then
                 devName = "mon" .. idx
-            elseif pType == "speaker" or pType == "cee_speaker" then
+            elseif countKey == "cee_speaker" then
                 devName = "speaker" .. idx
             elseif pType == "keyboard" or pType == "cee_keyboard" then
                 devName = "keyboard" .. idx
@@ -1171,9 +1763,7 @@ syscall_table[SYS.DEVLIST] = function(callerUser)
                 devName = "hub" .. idx
             end
 
-            local isSide = SIDES[name] == true
             local methods = peripheral.getMethods(name) or {}
-
             table.insert(devList, {
                 dev = "/dev/" .. devName,
                 bus = isSide and "side" or "network",
@@ -1183,65 +1773,19 @@ syscall_table[SYS.DEVLIST] = function(callerUser)
                 methods = methods
             })
         end
-
-    -- 3. CEE Signal Port (Pure descriptors on demand, ZERO tick pinging)
-    if _G.cee then
-        local maxPins = (_G.cee.getSignalCount and _G.cee.getSignalCount()) or 11
-        for pin = 1, maxPins do
-            if _G.cee.getMonitors then
-                local ok, m = pcall(_G.cee.getMonitors, pin)
-                if ok and m and m.getSize then
-                    typeCounts["ceemonitor"] = (typeCounts["ceemonitor"] or 0) + 1
-                    local idx = typeCounts["ceemonitor"] - 1
-                    table.insert(devList, {
-                        dev = "/dev/mon" .. idx,
-                        bus = "cee",
-                        type = "ceemonitor",
-                        interface = "pin_" .. pin,
-                        status = "READY",
-                        methods = { "getSize", "write", "setCursorPos", "clear", "blit", "setTextScale" }
-                    })
-                end
-            end
-            table.insert(devList, {
-                dev = "/dev/sig" .. pin,
-                bus = "cee",
-                type = "signal_port",
-                interface = "pin_" .. pin,
-                status = "ONLINE",
-                methods = { "read", "write", "send" }
-            })
-        end
     end
 
-    -- 4. CEE Data Hubs (via cee.listHubs API)
-    if _G.cee and _G.cee.listHubs then
-        local ok, hubs = pcall(_G.cee.listHubs)
-        if ok and type(hubs) == "table" then
-            for idx, hub in ipairs(hubs) do
-                local hId = (type(hub) == "table" and (hub.id or hub.hubId)) or tostring(hub)
-                local status = "ONLINE"
-                if type(hub) == "table" and hub.isPowered == false then
-                    status = "NO_POWER"
-                end
-                table.insert(devList, {
-                    dev = "/dev/hub" .. (idx - 1),
-                    bus = "cee",
-                    type = "data_hub",
-                    interface = "hub_" .. tostring(hId),
-                    status = status,
-                    methods = { "claimHubPin", "releaseHubPin", "hubSendPeers", "listHubClaims", "hubInfo" }
-                })
-            end
-        end
-    end
-
+    cachedDevList = devList
     return devList
 end
 
 local name_to_id = {
     exit        = SYS.EXIT,
     spawn       = SYS.SPAWN,
+    wait        = SYS.WAIT,
+    chdir       = SYS.CHDIR,
+    pipe        = SYS.PIPE,
+    dup2        = SYS.DUP2,
     read        = SYS.READ,
     write       = SYS.WRITE,
     open        = SYS.OPEN,
@@ -1263,7 +1807,12 @@ local name_to_id = {
     hostname    = SYS.HOSTNAME,
     useradd     = SYS.USERADD,
     userdel     = SYS.USERDEL,
-    devlist     = SYS.DEVLIST
+    devlist     = SYS.DEVLIST,
+    gethome     = SYS.GETHOME,
+    getconfig   = SYS.GETCONFIG,
+    getenv      = SYS.GETENV,
+    setenv      = SYS.SETENV,
+    getcwd      = SYS.GETCWD
 }
 
 local function dispatch_syscall(call_id, ...)
@@ -1289,83 +1838,56 @@ _G.kernel = {
     setUser     = function(u) return dispatch_syscall(SYS.SETUSER, u) end,
     getHome     = function(u) return dispatch_syscall(SYS.GETHOME, u) end,
     getConfigDir= function(app, u) return dispatch_syscall(SYS.GETCONFIG, app, u) end,
-    getTTY      = function() return dispatch_syscall(SYS.GETTTY) end,
-    setTTY      = function(tty) return dispatch_syscall(SYS.SETTTY, tty) end,
     getHostname = function() return dispatch_syscall(SYS.HOSTNAME) end,
     sync        = function() return dispatch_syscall(SYS.SYNC) end,
     proc        = proc_mgr,
-    syscall     = dispatch_syscall,
-    tty         = {
-        list = function()
-            local list = {}
-            for _, name in ipairs(ttyList) do
-                local tObj = ttyTerms[name]
-                local w, h = 51, 19
-                if tObj and tObj.getSize then w, h = tObj.getSize() end
-                local mons = {}
-                for mKey, tName in pairs(monitorToTTY) do
-                    if tName == name and not mons[mKey] then
-                        table.insert(mons, mKey)
-                    end
-                end
-                table.insert(list, {
-                    name = name,
-                    active = (name == activeTTY),
-                    resolution = { width = w, height = h },
-                    monitors = mons
-                })
-            end
-            return list
-        end,
-        get = function(name)
-            return ttyTerms[name or activeTTY]
-        end,
-        write = function(name, text)
-            local t = ttyTerms[name or activeTTY]
-            if not t then return false, "TTY not found" end
-            local h = fs.open("/dev/" .. (name or activeTTY), "w")
-            if h then
-                h.write(text)
-                h.close()
-                return true
-            end
-            return false, "Failed to open TTY device"
-        end,
-        clear = function(name)
-            local t = ttyTerms[name or activeTTY]
-            if t and t.clear then
-                pcall(t.clear)
-                if t.setCursorPos then pcall(t.setCursorPos, 1, 1) end
-                return true
-            end
-            return false, "TTY not found"
-        end,
-        switch = function(name)
-            if ttyTerms[name] then
-                activeTTY = name
-                return true
-            end
-            return false, "TTY not found"
-        end,
-        run = function(name, cmd, ...)
-            local t = ttyTerms[name]
-            if not t then return false, "TTY not found" end
-            local oldTerm = term.current()
-            pcall(term.redirect, t)
-            local args = { ... }
-            local ok, err = pcall(function()
-                if cmd:sub(-3) == ".sh" then
-                    shell.execute("/usr/bin/core/sh", cmd, table.unpack(args))
-                else
-                    shell.execute(cmd, table.unpack(args))
-                end
-            end)
-            pcall(term.redirect, oldTerm)
-            return ok, err
-        end
-    }
+    syscall     = dispatch_syscall
 }
 _G.syscall = dispatch_syscall
+
+-- Route global write / print / printError through per-process fd[1]/fd[2] when redirected
+local origWrite = _G._ORIG_WRITE or _G.write
+local origPrint = _G._ORIG_PRINT or _G.print
+local origPrintError = _G._ORIG_PRINT_ERROR or _G.printError
+_G._ORIG_WRITE = origWrite
+_G._ORIG_PRINT = origPrint
+_G._ORIG_PRINT_ERROR = origPrintError
+
+_G.write = function(sText)
+    local p = proc_mgr.current()
+    local fd1 = p and p.fds and p.fds[1]
+    if fd1 and fd1.kind ~= "tty" then
+        dispatch_syscall(SYS.WRITE, 1, tostring(sText or ""))
+        return 0
+    end
+    return origWrite(sText)
+end
+
+_G.print = function(...)
+    local p = proc_mgr.current()
+    local fd1 = p and p.fds and p.fds[1]
+    if fd1 and fd1.kind ~= "tty" then
+        local n = select("#", ...)
+        local parts = {}
+        for i = 1, n do parts[i] = tostring(select(i, ...)) end
+        dispatch_syscall(SYS.WRITE, 1, table.concat(parts, " ") .. "\n")
+        return 0
+    end
+    return origPrint(...)
+end
+
+_G.printError = function(...)
+    local p = proc_mgr.current()
+    local fd2 = p and p.fds and p.fds[2]
+    if fd2 and fd2.kind ~= "tty" then
+        local n = select("#", ...)
+        local parts = {}
+        for i = 1, n do parts[i] = tostring(select(i, ...)) end
+        dispatch_syscall(SYS.WRITE, 2, table.concat(parts, " ") .. "\n")
+        return
+    end
+    return origPrintError(...)
+end
 
 -- Initialize Luna udev Device Subsystem
 if fs.exists("/usr/lib/udev.lua") then
@@ -1404,10 +1926,7 @@ os.pullEventRaw = function(sFilter)
             if isCtrl then
                 ctrlHeld = true
             elseif isC and ctrlHeld then
-                local myTTY = ttyOwners[coroutine.running()]
-                if myTTY == activeTTY or not myTTY then
-                    return "terminate"
-                end
+                return "terminate"
             end
         elseif ev == "key_up" then
             local isCtrl = (p1 == 341 or p1 == 345 or p1 == 29 or p1 == 157)
@@ -1417,16 +1936,7 @@ os.pullEventRaw = function(sFilter)
             end
         end
 
-        local isInputEvent = (ev == "key" or ev == "key_up" or ev == "char" or ev == "paste")
-        if isInputEvent then
-            local myTTY = ttyOwners[coroutine.running()]
-            -- Deliver keyboard events strictly to the currently focused TTY!
-            if myTTY == activeTTY or not myTTY then
-                return table.unpack(eventData, 1, eventData.n)
-            end
-        else
-            return table.unpack(eventData, 1, eventData.n)
-        end
+        return table.unpack(eventData, 1, eventData.n)
     end
 end
 
@@ -1887,6 +2397,9 @@ local function runLunaShell()
         return newPath
     end
 
+    -- Expose configured shell globally for child processes loaded via loadfile
+    _G.shell = shell
+
     -- Clear legacy CraftOS aliases, completion info, and register Luna aliases
     if shell.aliases and shell.clearAlias then
         for alias in pairs(shell.aliases()) do
@@ -2051,6 +2564,40 @@ local function runLunaShell()
         return string.format("[%s@%s]%s %s> ", curUser, _G.SYSTEM_NAME or "luna", promptSymbol, displayDir)
     end
 
+    -- Delegate interactive shell to userland shell (sh.lua / bash.lua) as a real child process
+    local userShellPath = nil
+    if _G.systemd and _G.systemd.getUser then
+        local uInfo = _G.systemd.getUser(curUser)
+        if uInfo and uInfo.shell and uInfo.shell ~= "" and uInfo.shell ~= "/usr/bin/core/shell" then
+            if fs.exists(uInfo.shell) and not fs.isDir(uInfo.shell) then
+                userShellPath = uInfo.shell
+            elseif fs.exists(uInfo.shell .. ".lua") and not fs.isDir(uInfo.shell .. ".lua") then
+                userShellPath = uInfo.shell .. ".lua"
+            end
+        end
+    end
+    if not userShellPath then
+        if fs.exists("/usr/bin/core/sh.lua") then userShellPath = "/usr/bin/core/sh.lua"
+        elseif fs.exists("/usr/bin/core/bash.lua") then userShellPath = "/usr/bin/core/bash.lua"
+        end
+    end
+    if userShellPath then
+        local env = setmetatable({ shell = _G.shell or shell }, { __index = _G })
+        local sFn, sErr = loadfile(userShellPath, "t", env)
+        if sFn then
+            local shPid = proc_mgr.spawn(fs.getName(userShellPath), userShellPath, curUser, 1, {
+                cwd = curHome,
+                fn = function()
+                    sFn("--login")
+                end
+            })
+            proc_mgr.wait(shPid)
+            return
+        elseif printError then
+            printError("Failed to launch userland shell " .. userShellPath .. ": " .. tostring(sErr))
+        end
+    end
+
     local history = {}
     while true do
         local pStr = getPromptString()
@@ -2209,6 +2756,38 @@ local function runBackgroundServices()
             end
         end
 
+        -- Hot-plug monitor detection: invalidate devlist cache and update mirror output
+        if ev == "peripheral" or ev == "peripheral_detach" then
+            cachedDevList = nil
+            pcall(rebuildMirrorDisplay, false)
+        end
+
+        -- Step active child processes spawned via proc_mgr.spawn (respecting coroutine event filters!)
+        for idx = #procThreads, 1, -1 do
+            local p = procThreads[idx]
+            local co = p.co
+            if not co or p.state == "Z" then
+                table.remove(procThreads, idx)
+            elseif coroutine.status(co) == "suspended" then
+                if not p.filter or p.filter == ev or ev == "terminate" then
+                    local okR, resR = coroutine.resume(co, table.unpack(evData, 1, evData.n))
+                    if not okR then
+                        if printError then pcall(printError, tostring(resR)) end
+                        finishProcess(p, 1)
+                        table.remove(procThreads, idx)
+                    elseif not p.co or p.state == "Z" or coroutine.status(co) == "dead" then
+                        finishProcess(p, p.exitCode or 0)
+                        table.remove(procThreads, idx)
+                    else
+                        p.filter = resR
+                    end
+                end
+            elseif coroutine.status(co) == "dead" then
+                finishProcess(p, p.exitCode or 0)
+                table.remove(procThreads, idx)
+            end
+        end
+
         -- Do not forward terminal keyboard input to background daemons
         if ev ~= "key" and ev ~= "key_up" and ev ~= "char" and ev ~= "paste" then
             local threads = _G._DAEMON_THREADS or daemonThreads
@@ -2217,7 +2796,10 @@ local function runBackgroundServices()
                 if _G["_DAEMON_" .. d.name] == false then
                     table.remove(threads, idx)
                 elseif coroutine.status(d.co) == "suspended" then
-                    coroutine.resume(d.co, table.unpack(evData, 1, evData.n))
+                    if not d.filter or d.filter == ev or ev == "terminate" then
+                        local okD, resD = coroutine.resume(d.co, table.unpack(evData, 1, evData.n))
+                        if okD then d.filter = resD end
+                    end
                 elseif coroutine.status(d.co) == "dead" then
                     table.remove(threads, idx)
                 end
@@ -2226,59 +2808,32 @@ local function runBackgroundServices()
     end
 end
 
-local function runTTYSession(thisTTY)
-    local co = coroutine.running()
-    ttyOwners[co] = thisTTY
-
+local function runConsoleSession()
     while not _G._SERVICES_READY do
         sleep(0.05)
     end
 
-    local thisTerm = ttyTerms[thisTTY]
-    if not thisTerm then
-        return
-    end
-
-    coroTerms[co] = thisTerm
-
     while true do
-        thisTerm.clear()
-        thisTerm.setCursorPos(1, 1)
+        term.redirect(mirrorTerm)
+        term.clear()
+        term.setCursorPos(1, 1)
 
-        -- If tty1, authenticate user. Secondary TTYs auto-inherit logged-in user without asking for login!
-        local user = "root"
-        if thisTTY == "tty1" then
-            user = authenticateUser()
-            _G.CURRENT_USER = user
-            _G.LOGIN_USER   = user
-            _G._MULTI_DISPLAY_READY = true
-        else
-            while not _G._MULTI_DISPLAY_READY do
-                sleep(0.05)
-            end
-            user = _G.CURRENT_USER or "root"
-        end
+        local user = authenticateUser()
+        _G.CURRENT_USER = user
+        _G.LOGIN_USER   = user
 
         local okK, errK = pcall(runLunaShell)
         if not okK then
-            thisTerm.clear()
-            thisTerm.setCursorPos(1, 1)
-            printError("Shell crashed on " .. thisTTY .. ": " .. tostring(errK))
+            term.redirect(mirrorTerm)
+            term.clear()
+            term.setCursorPos(1, 1)
+            printError("Shell crashed: " .. tostring(errK))
             print("Press any key to restart shell...")
             os.pullEvent("key")
         end
     end
 end
 
--- Launch interactive sessions dynamically for all active TTYs/monitors
+-- Initialize unified mirrored display and launch single console session
 initDisplay()
-
-local ttyRunners = {}
-for ttyName, _ in pairs(ttyTerms) do
-    local name = ttyName
-    table.insert(ttyRunners, function()
-        runTTYSession(name)
-    end)
-end
-
-parallel.waitForAny(runBackgroundServices, table.unpack(ttyRunners))
+parallel.waitForAny(runBackgroundServices, runConsoleSession)

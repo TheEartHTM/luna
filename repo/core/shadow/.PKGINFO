@@ -1,6 +1,6 @@
 # Generated for Luna OS
 pkgname = shadow
-pkgver = 4.16.0-2
+pkgver = 4.16.0-3
 pkgdesc = User, group, and password administration utilities
 repo = core
 path = /usr/bin/core

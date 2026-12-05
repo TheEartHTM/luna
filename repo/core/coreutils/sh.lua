@@ -245,6 +245,67 @@ local function createInterpreter(customEnv, parentFunctions)
     end
 
     -- Execute a pipeline (handles pipes | and redirections)
+    local function splitCommandList(line)
+        local list = {}
+        local cur = {}
+        local inSingle = false
+        local inDouble = false
+        local i = 1
+        local len = #line
+        local nextOp = nil
+        while i <= len do
+            local ch = line:sub(i, i)
+            if ch == "'" and not inDouble then
+                inSingle = not inSingle
+                table.insert(cur, ch)
+            elseif ch == '"' and not inSingle then
+                inDouble = not inDouble
+                table.insert(cur, ch)
+            elseif not inSingle and not inDouble then
+                local two = line:sub(i, i + 1)
+                if two == "&&" or two == "||" then
+                    local seg = trim(table.concat(cur))
+                    if seg ~= "" then table.insert(list, { cmd = seg, op = nextOp }) end
+                    cur = {}
+                    nextOp = two
+                    i = i + 1
+                elseif ch == ";" then
+                    local seg = trim(table.concat(cur))
+                    if seg ~= "" then table.insert(list, { cmd = seg, op = nextOp }) end
+                    cur = {}
+                    nextOp = ";"
+                else
+                    table.insert(cur, ch)
+                end
+            else
+                table.insert(cur, ch)
+            end
+            i = i + 1
+        end
+        local lastSeg = trim(table.concat(cur))
+        if lastSeg ~= "" then table.insert(list, { cmd = lastSeg, op = nextOp }) end
+        return list
+    end
+
+    function interp:executeLine(lineStr)
+        local items = splitCommandList(lineStr)
+        local code = self.lastExitCode or 0
+        for _, item in ipairs(items) do
+            if self.shouldExit then break end
+            local shouldRun = true
+            if item.op == "&&" and code ~= 0 then
+                shouldRun = false
+            elseif item.op == "||" and code == 0 then
+                shouldRun = false
+            end
+            if shouldRun then
+                code = self:executePipeline(item.cmd)
+            end
+        end
+        self.lastExitCode = code
+        return code
+    end
+
     function interp:executePipeline(pipeLineStr)
         local pipeParts = {}
         for part in pipeLineStr:gmatch("[^|]+") do
@@ -330,17 +391,51 @@ local function createInterpreter(customEnv, parentFunctions)
                 pcall(devTermObj.setCursorPos, 1, 1)
             end
         elseif needsCapture and term and term.redirect then
+            local cx, cy = 1, 1
+            local cw, ch = 80, 25
+            if oldTerm and oldTerm.getSize then
+                local okS, w, h = pcall(oldTerm.getSize)
+                if okS and w and h then cw, ch = w, h end
+            end
             local captureTerm = {
-                write = function(s) table.insert(outputBuffer, tostring(s)) end,
-                blit = function(t, f, b) table.insert(outputBuffer, tostring(t)) end,
-                clear = function() outputBuffer = {} end,
+                write = function(s)
+                    local str = tostring(s)
+                    table.insert(outputBuffer, str)
+                    cx = cx + #str
+                end,
+                blit = function(t, f, b)
+                    local str = tostring(t)
+                    table.insert(outputBuffer, str)
+                    cx = cx + #str
+                end,
+                clear = function()
+                    outputBuffer = {}
+                    cx, cy = 1, 1
+                end,
                 clearLine = function() end,
-                getCursorPos = function() return 1, 1 end,
-                setCursorPos = function() end,
+                getCursorPos = function() return cx, cy end,
+                setCursorPos = function(x, y)
+                    x = tonumber(x) or 1
+                    y = tonumber(y) or cy
+                    if y > cy then
+                        for _ = 1, (y - cy) do
+                            table.insert(outputBuffer, "\n")
+                        end
+                    end
+                    cx, cy = x, y
+                end,
                 setCursorBlink = function() end,
                 getCursorBlink = function() return false end,
-                getSize = function() return 80, 25 end,
-                scroll = function() end,
+                getSize = function() return cw, ch end,
+                scroll = function(n)
+                    n = tonumber(n) or 1
+                    if n > 0 then
+                        for _ = 1, n do
+                            table.insert(outputBuffer, "\n")
+                        end
+                        cy = math.max(1, cy - n)
+                    end
+                end,
                 setTextColor = function() end,
                 setTextColour = function() end,
                 getTextColor = function() return 1 end,
@@ -374,8 +469,7 @@ local function createInterpreter(customEnv, parentFunctions)
             local echoStr = table.concat(args, " ")
             if needsCapture then
                 table.insert(outputBuffer, echoStr .. "\n")
-            end
-            if not redirFile then
+            else
                 print(echoStr)
             end
             exitCode = 0
@@ -395,18 +489,45 @@ local function createInterpreter(customEnv, parentFunctions)
         -- 4. Built-in: read
         elseif cmd == "read" then
             local varName = args[1] or "REPLY"
-            local val = read and read() or ""
+            local val = ""
+            if pipeInput ~= nil then
+                local nl = pipeInput:find("\n", 1, true)
+                val = nl and pipeInput:sub(1, nl - 1) or pipeInput
+            elseif read then
+                val = read() or ""
+            end
             self.env[varName] = val
             exitCode = 0
 
         -- 5. Built-in: cd
         elseif cmd == "cd" then
             local targetDir = args[1] or self.env.HOME or "/"
-            if shell and shell.setDir then
-                local ok = shell.setDir(targetDir)
-                if ok then self.env.PWD = targetDir; exitCode = 0 else exitCode = 1 end
+            local baseDir = (shell and shell.dir and shell.dir()) or ""
+            local combined
+            if targetDir:sub(1, 1) == "/" then
+                combined = targetDir
             else
-                self.env.PWD = targetDir
+                combined = (baseDir == "" and targetDir) or (baseDir .. "/" .. targetDir)
+            end
+            local parts = {}
+            for seg in combined:gmatch("[^/]+") do
+                if seg == ".." then
+                    if #parts > 0 then table.remove(parts) end
+                elseif seg ~= "." and seg ~= "" then
+                    table.insert(parts, seg)
+                end
+            end
+            local resolved = table.concat(parts, "/")
+            local absPath = (resolved == "") and "/" or ("/" .. resolved)
+            if not fs.exists(absPath) or not fs.isDir(absPath) then
+                printError("sh: cd: " .. tostring(targetDir) .. ": No such file or directory")
+                exitCode = 1
+            else
+                if shell and shell.setDir then shell.setDir(resolved) end
+                if _G.kernel and _G.kernel.syscall then
+                    pcall(_G.kernel.syscall, "chdir", absPath)
+                end
+                self.env.PWD = absPath
                 exitCode = 0
             end
 
@@ -442,7 +563,7 @@ local function createInterpreter(customEnv, parentFunctions)
             if cmd:find("/") then
                 local resolved = (shell and shell.resolve and shell.resolve(cmd)) or cmd
                 table.insert(searchPaths, resolved)
-                if not resolved:sub(-4) == ".lua" then
+                if resolved:sub(-4) ~= ".lua" then
                     table.insert(searchPaths, resolved .. ".lua")
                 end
             else
@@ -473,11 +594,68 @@ local function createInterpreter(customEnv, parentFunctions)
                             exitCode = 127
                         end
                     else
-                        if shell and shell.run then
+                        local baseShell = _G.shell or shell
+                        local childShell = baseShell and setmetatable({
+                            getRunningProgram = function() return full end
+                        }, { __index = baseShell }) or nil
+                        local childEnvTable = { shell = childShell }
+                        if pipeInput ~= nil then
+                            local pipeLines = {}
+                            local pos = 1
+                            while pos <= #pipeInput do
+                                local nl = pipeInput:find("\n", pos, true)
+                                if nl then
+                                    table.insert(pipeLines, pipeInput:sub(pos, nl - 1))
+                                    pos = nl + 1
+                                else
+                                    table.insert(pipeLines, pipeInput:sub(pos))
+                                    break
+                                end
+                            end
+                            local pipeIdx = 0
+                            local function pipeReadLine()
+                                pipeIdx = pipeIdx + 1
+                                return pipeLines[pipeIdx]
+                            end
+                            childEnvTable._PIPE_STDIN = true
+                            childEnvTable.read = pipeReadLine
+                            if io then
+                                childEnvTable.io = setmetatable({
+                                    read = function(fmt)
+                                        if fmt == "*a" or fmt == "a" or fmt == "*all" then
+                                            local rem = {}
+                                            while pipeIdx < #pipeLines do
+                                                pipeIdx = pipeIdx + 1
+                                                table.insert(rem, pipeLines[pipeIdx])
+                                            end
+                                            return #rem > 0 and table.concat(rem, "\n") or ""
+                                        end
+                                        return pipeReadLine()
+                                    end
+                                }, { __index = io })
+                            end
+                        end
+                        local childEnv = setmetatable(childEnvTable, { __index = _G })
+                        if _G.kernel and _G.kernel.proc and _G.kernel.proc.spawn and _G.kernel.proc.wait then
+                            local fn, err = loadfile(full, "t", childEnv)
+                            if fn then
+                                local cArgs = { table.unpack(args) }
+                                local pid = _G.kernel.proc.spawn(cmd, full, _G.CURRENT_USER, nil, {
+                                    fn = function()
+                                        fn(table.unpack(cArgs))
+                                    end
+                                })
+                                exitCode = _G.kernel.proc.wait(pid) or 0
+                            else
+                                if oldTerm then pcall(term.redirect, oldTerm) end
+                                printError("sh: syntax error in " .. full .. ": " .. tostring(err))
+                                exitCode = 127
+                            end
+                        elseif shell and shell.run then
                             local ok = shell.run(full, table.unpack(args))
                             exitCode = ok and 0 or 1
                         else
-                            local fn, err = loadfile(full)
+                            local fn, err = loadfile(full, "t", childEnv)
                             if fn then
                                 local ok, res = pcall(fn, table.unpack(args))
                                 exitCode = ok and 0 or 1
@@ -541,7 +719,7 @@ local function createInterpreter(customEnv, parentFunctions)
             if self.shouldExit then break end
 
             if s.type == "cmd" then
-                self:executePipeline(s.line)
+                self:executeLine(s.line)
             elseif s.type == "func" then
                 self.functions[s.name] = s.block
             elseif s.type == "if" then
@@ -719,17 +897,58 @@ end
 -- CLI Runner
 local args = { ... }
 
-if #args == 0 then
-    -- Interactive mode
-    print("Luna sh - POSIX shell v5.2")
-    print("Type 'exit' to quit.")
+if #args == 0 or args[1] == "-i" or args[1] == "--login" then
+    -- Interactive userland shell mode
     local interp = createInterpreter()
+    local history = {}
+
+    local function getPrompt()
+        local curUser = _G.CURRENT_USER or "root"
+        local curHome = (_G.systemd and _G.systemd.getUserHome and _G.systemd.getUserHome(curUser))
+            or (curUser == "root" and "/" or ("/home/" .. curUser))
+        local sDir = (shell and shell.dir and shell.dir()) or ""
+        if sDir == "root" then
+            sDir = ""
+            if shell and shell.setDir then shell.setDir("") end
+        end
+        local rawDir = (sDir == "") and "/" or ("/" .. sDir)
+        local sym = (curUser == "root") and "#" or "$"
+        local disp = rawDir
+        if curUser == "root" then
+            if rawDir == "/" then disp = "~" end
+        else
+            if rawDir == curHome then
+                disp = "~"
+            elseif rawDir:sub(1, #curHome + 1) == curHome .. "/" then
+                disp = "~" .. rawDir:sub(#curHome + 1)
+            end
+        end
+        return string.format("[%s@%s]%s %s> ", curUser, _G.SYSTEM_NAME or "luna", sym, disp)
+    end
+
     while not interp.shouldExit do
-        io.write("sh$ ")
-        local line = read and read() or nil
-        if not line or line == "exit" then break end
-        if trim(line) ~= "" then
-            interp:executePipeline(trim(line))
+        write(getPrompt())
+        local line = read and read(nil, history, shell and shell.complete) or nil
+        if not line then
+            print("^C")
+        else
+            local trimmed = trim(line)
+            if trimmed == "exit" or trimmed == "logout" then
+                if (_G.CURRENT_USER or "root") ~= (_G.LOGIN_USER or "root") then
+                    local retUser = _G.LOGIN_USER or "root"
+                    print("Logout: returning to " .. retUser .. "...")
+                    _G.CURRENT_USER = retUser
+                    local h = (_G.systemd and _G.systemd.getUserHome and _G.systemd.getUserHome(retUser))
+                        or (retUser == "root" and "/" or ("/home/" .. retUser))
+                    if shell and shell.setDir then shell.setDir(h) end
+                else
+                    print("Logging out...")
+                    break
+                end
+            elseif trimmed ~= "" then
+                table.insert(history, trimmed)
+                interp:runScript(trimmed, {}, "sh")
+            end
         end
     end
 elseif args[1] == "-c" then

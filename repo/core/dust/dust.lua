@@ -701,6 +701,14 @@ local function printWarn(text)
     end
 end
 
+local function printProgress(label)
+    local tw = (term and term.getSize and select(1, term.getSize())) or 51
+    local suffixLen = 8 -- " [" + "] 100%"
+    local barLen = math.max(8, math.min(36, tw - #label - suffixLen - 1))
+    local pad = math.max(1, tw - #label - barLen - suffixLen)
+    print(label .. string.rep(" ", pad) .. "[" .. string.rep("#", barLen) .. "] 100%")
+end
+
 --------------------------------------------------------------------------------
 -- CLI Argument Parsing
 --------------------------------------------------------------------------------
@@ -1034,7 +1042,7 @@ elseif op == "S" then
                         syncDB[k] = v
                     end
                 end
-                print(string.format(" %-24s [####################################] 100%%", repo))
+                printProgress(" " .. repo)
             else
                 if repo == "overrides" then
                     -- overrides repository is optional: skip quietly if not present
@@ -1153,7 +1161,7 @@ elseif op == "S" then
             local repo = remotePkg.repo or (u.name == "core" and "core" or "extra")
             local files = remotePkg.files or {}
 
-            print(string.format("(%d/%d) downloading %-20s [####################################] 100%%", i, #toUpgrade, u.name))
+            printProgress(string.format("(%d/%d) downloading %s", i, #toUpgrade, u.name))
 
             local pkgFailed = false
             local pkgDir = remotePkg.package_dir or u.name
@@ -1210,7 +1218,7 @@ elseif op == "S" then
 
             db[u.name] = remotePkg
             saveDB(db)
-            print(string.format("(%d/%d) %s %-20s [####################################] 100%%", i, #toUpgrade, u.reason == "upgrade" and "upgrading" or "reinstalling", u.name))
+            printProgress(string.format("(%d/%d) %s %s", i, #toUpgrade, u.reason == "upgrade" and "upgrading" or "reinstalling", u.name))
         end
 
         printSection("Running post-transaction hooks...")
@@ -1526,7 +1534,7 @@ elseif op == "S" then
                 remotePkg.install_reason = u.isExplicit and "explicit" or "dependency"
                 db[pkgName] = remotePkg
                 saveDB(db)
-                print(string.format("(%d/%d) %s %-20s [####################################] 100%%", i, #toInstall, u.isInstalled and "reinstalling" or "installing", pkgName))
+                printProgress(string.format("(%d/%d) %s %s", i, #toInstall, u.isInstalled and "reinstalling" or "installing", pkgName))
             else
                 printErr(string.format("failed to install %s due to transfer errors", pkgName))
             end
@@ -1610,7 +1618,7 @@ elseif op == "R" then
                         if fs.exists(infoDir) then pcall(fs.delete, infoDir) end
 
                         db[remName] = nil
-                        print(string.format("(%d/%d) removing %-24s [####################################] 100%%", idx, #toRemove, remName))
+                        printProgress(string.format("(%d/%d) removing %s", idx, #toRemove, remName))
                     end
                     saveDB(db)
                 else

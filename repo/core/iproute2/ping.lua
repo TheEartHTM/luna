@@ -32,12 +32,14 @@ end
 local conf = net.loadConfig()
 if not conf.ip then
     printError("ping: connect: Network is unconfigured. Run 'dhcpcd' to obtain an IP address.")
+    if _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end
     return
 end
 
 local isUp, statusMsg = net.checkPinStatus(overridePin)
 if not isUp then
     printError("ping: connect: Network is down (" .. statusMsg .. ")")
+    if _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end
     return
 end
 
@@ -45,6 +47,7 @@ local targetHost = target
 local resolvedIp = net.resolveHost and net.resolveHost(target, 1.5, overridePin)
 if not resolvedIp then
     printError("ping: " .. target .. ": Name or service not known")
+    if _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end
     return
 end
 target = resolvedIp

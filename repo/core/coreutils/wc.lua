@@ -54,6 +54,7 @@ if #files == 0 then
     printStats(l, w, b)
 else
     local totalL, totalW, totalB = 0, 0, 0
+    local hasError = false
     for _, f in ipairs(files) do
         local r = (shell and shell.resolve and shell.resolve(f)) or f
         if fs.exists(r) and not fs.isDir(r) then
@@ -69,9 +70,11 @@ else
             end
         else
             printError("wc: " .. f .. ": No such file or directory")
+            hasError = true
         end
     end
     if #files > 1 then
         printStats(totalL, totalW, totalB, "total")
     end
+    if hasError and _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end
 end

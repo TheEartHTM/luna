@@ -197,9 +197,37 @@ local function resolveMonitorTarget(name)
         end
     end
 
-    local pNum = clean:match("^sig(%d+)$") or clean:match("^pin_?(%d+)$") or clean:match("^cee_signal_?(%d+)$")
-    if pNum and _G.cee and _G.cee.getMonitors then
-        local ok, m = pcall(_G.cee.getMonitors, tonumber(pNum))
+    local hPin, hIdx, hHub = clean:match("^pin_?(%d+)#(%d+)_(%d+)$")
+    if not hPin then hPin, hIdx, hHub = clean:match("^sig(%d+):(%d+)_(%d+)$") end
+    if hPin and hIdx and hHub and _G.cee and _G.cee.getMonitors then
+        local ok, m = pcall(_G.cee.getMonitors, { tonumber(hHub), tonumber(hPin) }, tonumber(hIdx))
+        if ok and m and (m.getSize or m.blit or m.write) then
+            return m
+        end
+    end
+
+    local dPin, dHub = clean:match("^pin_?(%d+)_(%d+)$")
+    if not dPin then dPin, dHub = clean:match("^sig(%d+)_(%d+)$") end
+    if dPin and dHub and _G.cee and _G.cee.getMonitors then
+        local ok, m = pcall(_G.cee.getMonitors, { tonumber(dHub), tonumber(dPin) })
+        if ok and m and (m.getSize or m.blit or m.write) then
+            return m
+        end
+    end
+
+    local pNum, pSub = clean:match("^sig(%d+):(%d+)$")
+    if not pNum then pNum, pSub = clean:match("^pin_?(%d+)#(%d+)$") end
+    if not pNum then pNum, pSub = clean:match("^cee_signal_?(%d+)_(%d+)$") end
+    if pNum and pSub and _G.cee and _G.cee.getMonitors then
+        local ok, m = pcall(_G.cee.getMonitors, tonumber(pNum), tonumber(pSub))
+        if ok and m and (m.getSize or m.blit or m.write) then
+            return m
+        end
+    end
+
+    local singlePin = clean:match("^sig(%d+)$") or clean:match("^pin_?(%d+)$") or clean:match("^cee_signal_?(%d+)$")
+    if singlePin and _G.cee and _G.cee.getMonitors then
+        local ok, m = pcall(_G.cee.getMonitors, tonumber(singlePin))
         if ok and m and (m.getSize or m.blit or m.write) then
             return m
         end
@@ -240,10 +268,40 @@ local function setupDisplayAdapter(monArg, wArg, monsArg, scale)
                 end
             end
             if _G.cee and _G.cee.getMonitors then
-                for pin = 1, 11 do
-                    local ok, m = pcall(_G.cee.getMonitors, pin)
+                local function collectCeePin(pinArg, pinNum, hubId)
+                    local ok, m = pcall(_G.cee.getMonitors, pinArg)
                     if ok and m and m.getSize then
-                        table.insert(monList, "sig" .. pin)
+                        local count = 1
+                        if m.getCount then
+                            local okC, c = pcall(m.getCount)
+                            if okC and type(c) == "number" and c > 0 then count = c end
+                        end
+                        local hubSuffix = hubId and ("_" .. tostring(hubId)) or ""
+                        if count > 1 then
+                            for subIdx = 1, count do
+                                table.insert(monList, "pin_" .. pinNum .. "#" .. subIdx .. hubSuffix)
+                            end
+                        else
+                            table.insert(monList, "pin_" .. pinNum .. hubSuffix)
+                        end
+                    end
+                end
+                local maxPins = (_G.cee.getSignalCount and _G.cee.getSignalCount()) or 11
+                for pin = 1, maxPins do
+                    collectCeePin(pin, pin, nil)
+                end
+                if _G.cee.listHubs then
+                    local okH, hubs = pcall(_G.cee.listHubs)
+                    if okH and type(hubs) == "table" then
+                        for _, hub in ipairs(hubs) do
+                            local hId = type(hub) == "table" and (hub.id or hub.hubId)
+                            local hPins = (type(hub) == "table" and tonumber(hub.pins)) or 11
+                            if hId then
+                                for pin = 1, hPins do
+                                    collectCeePin({ hId, pin }, pin, hId)
+                                end
+                            end
+                        end
                     end
                 end
             end

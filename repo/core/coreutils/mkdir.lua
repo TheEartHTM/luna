@@ -13,14 +13,18 @@ end
 
 if #dirs == 0 then
     printError("Usage: mkdir [-p] <dir1> [dir2...]")
+    if _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end
     return
 end
 
+local hasError = false
 for _, path in ipairs(dirs) do
     local resolved = (shell and shell.resolve and shell.resolve(path)) or path
     if fs.exists(resolved) and not pFlag then
         printError("mkdir: cannot create directory '" .. path .. "': File exists")
+        hasError = true
     else
         fs.makeDir(resolved)
     end
 end
+if hasError and _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end

@@ -386,6 +386,43 @@ function M.checkAccess(path, user, req)
     return permChar == req
 end
 
+local function isUserInGroup(username, groupName)
+    if not username or not groupName then return false end
+    local userGid = nil
+    local u = M.getUser(username)
+    if u then userGid = u.gid end
+
+    if not fs.exists(GROUP_FILE) then return false end
+    local gh = fs.open(GROUP_FILE, "r")
+    if not gh then return false end
+    local inGroup = false
+    while true do
+        local line = gh.readLine()
+        if not line then break end
+        line = line:match("^%s*(.-)%s*$")
+        if line ~= "" and line:sub(1, 1) ~= "#" then
+            local gName, _, gId, members = line:match("^([^:]+):([^:]*):([^:]+):?(.*)$")
+            if gName == groupName then
+                if userGid and tonumber(gId) == tonumber(userGid) then
+                    inGroup = true
+                    break
+                end
+                if members and members ~= "" then
+                    for m in members:gmatch("[^,]+") do
+                        if m:match("^%s*(.-)%s*$") == username then
+                            inGroup = true
+                            break
+                        end
+                    end
+                end
+                if inGroup then break end
+            end
+        end
+    end
+    gh.close()
+    return inGroup
+end
+
 function M.checkSudoers(username)
     if username == "root" then return true end
     if not fs.exists(SUDOERS_FILE) then return false end
@@ -397,10 +434,17 @@ function M.checkSudoers(username)
         if not line then break end
         line = line:match("^%s*(.-)%s*$")
         if line ~= "" and line:sub(1, 1) ~= "#" then
-            local u = line:match("^([%w_%-]+)")
-            if u == username then
-                allowed = true
-                break
+            local entry = line:match("^(%S+)")
+            if entry then
+                if entry:sub(1, 1) == "%" then
+                    if isUserInGroup(username, entry:sub(2)) then
+                        allowed = true
+                        break
+                    end
+                elseif entry == username then
+                    allowed = true
+                    break
+                end
             end
         end
     end

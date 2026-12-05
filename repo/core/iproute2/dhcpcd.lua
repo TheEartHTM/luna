@@ -9,6 +9,7 @@ local conf = net.loadConfig()
 local isUp, statusMsg = net.checkPinStatus()
 if not isUp then
     printError("dhcpcd: eth0: carrier lost (" .. statusMsg .. ")")
+    if _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end
     return
 end
 
@@ -20,4 +21,5 @@ if ok then
     print(":: eth0: adding default route via " .. (res.gateway or "none"))
 else
     printError("dhcpcd: " .. tostring(res))
+    if _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end
 end

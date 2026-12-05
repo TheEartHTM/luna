@@ -66,6 +66,7 @@ end
 
 local fileTargets = {}
 local dirTargets = {}
+local hasError = false
 
 for _, rawTarget in ipairs(targets) do
     local fullPath = resolvePath(rawTarget)
@@ -73,6 +74,7 @@ for _, rawTarget in ipairs(targets) do
 
     if not fs.exists(clean) then
         printError("ls: cannot access '" .. rawTarget .. "': No such file or directory")
+        hasError = true
     elseif not fs.isDir(clean) then
         table.insert(fileTargets, { raw = rawTarget, clean = clean, name = fs.getName(clean) })
     else
@@ -241,4 +243,8 @@ for _, dt in ipairs(dirTargets) do
 
             if #dirTargets > 1 then print() end
     end
+end
+
+if hasError and _G.kernel and _G.kernel.syscall then
+    _G.kernel.syscall("exit", 2)
 end

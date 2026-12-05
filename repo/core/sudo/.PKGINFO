@@ -1,6 +1,6 @@
 # Generated for Luna OS
 pkgname = sudo
-pkgver = 1.9.15-1
+pkgver = 1.9.15-4
 pkgdesc = Give certain users the ability to run commands as root
 repo = core
 path = /usr/bin/core

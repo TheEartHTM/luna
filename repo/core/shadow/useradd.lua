@@ -27,6 +27,7 @@ end
 local curUser = (_G.kernel and _G.kernel.syscall and _G.kernel.syscall("getuser")) or _G.CURRENT_USER or "root"
 if curUser ~= "root" then
     printErr("Permission denied: only root can add users.")
+    if _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end
     return
 end
 

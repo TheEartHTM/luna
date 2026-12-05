@@ -11,11 +11,13 @@ local u = systemd and systemd.getUser and systemd.getUser(targetUser)
 
 if not u then
     printError("su: user " .. targetUser .. " does not exist")
+    if _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end
     return
 end
 
 if u.password == "!" or (u.password and u.password:sub(1, 1) == "!") then
     printError("su: account '" .. targetUser .. "' is locked (direct login disabled)")
+    if _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end
     return
 end
 
@@ -28,6 +30,7 @@ if curUser ~= "root" and targetUser ~= curUser then
         local pwd = read("*")
         if not systemd.verifyPassword(targetUser, pwd) then
             printError("su: Authentication failure")
+            if _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end
             return
         end
     end

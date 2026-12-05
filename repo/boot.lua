@@ -19,7 +19,8 @@ local orig = _G.ORIG_FS or {
     find = fs.find,
     complete = fs.complete,
     getDir = fs.getDir,
-    getName = fs.getName
+    getName = fs.getName,
+    combine = fs.combine
 }
 _G.ORIG_FS = orig
 
@@ -38,7 +39,19 @@ if #drives == 0 then
 end
 
 local function cleanPath(path)
-    return fs.combine(path, "")
+    local raw = tostring(path or ""):gsub("\\", "/")
+    if orig.combine then
+        raw = orig.combine(raw, "")
+    end
+    local parts = {}
+    for seg in raw:gmatch("[^/]+") do
+        if seg == ".." then
+            if #parts > 0 then table.remove(parts) end
+        elseif seg ~= "." and seg ~= "" then
+            table.insert(parts, seg)
+        end
+    end
+    return table.concat(parts, "/")
 end
 
 local function isHiddenRootItem(name)

@@ -16,6 +16,7 @@ end
 if not mode or not target then
     printError("Usage: chmod [-R] <mode> <file|dir>")
     print("Example: chmod 755 /etc or chmod 700 /home/test")
+    if _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end
     return
 end
 
@@ -46,6 +47,7 @@ end
 
 if not symbolicMode or #symbolicMode ~= 9 then
     printError("chmod: invalid mode: '" .. mode .. "'")
+    if _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end
     return
 end
 
@@ -55,6 +57,7 @@ local function apply(path)
     local resolved = shell.resolve(path)
     if not fs.exists(resolved) then
         printError("chmod: cannot access '" .. path .. "': No such file or directory")
+        if _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end
         return
     end
 

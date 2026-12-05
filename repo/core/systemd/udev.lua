@@ -208,20 +208,47 @@ function M.list()
             if _G.cee.getMonitors then
                 local ok, m = pcall(_G.cee.getMonitors, pin)
                 if ok and m and m.getSize then
-                    local devPath = getNextDevName("mon")
-                    local monObj = {
-                        dev = devPath,
-                        name = "pin_" .. pin,
-                        type = "ceemonitor",
-                        subsystem = "display",
-                        bus = "cee",
-                        pin = pin,
-                        status = "READY",
-                        methods = { "getSize", "write", "setCursorPos", "clear", "blit", "setTextScale" },
-                        wrap = m,
-                        properties = { DEVNAME = devPath, PIN = pin, SUBSYSTEM = "display", BUS = "cee" }
-                    }
-                    table.insert(devices, wrapDeviceObject(monObj))
+                    local count = 1
+                    if m.getCount then
+                        local okC, c = pcall(m.getCount)
+                        if okC and type(c) == "number" and c > 0 then count = c end
+                    end
+                    if count > 1 then
+                        for subIdx = 1, count do
+                            local okSub, sub = pcall(_G.cee.getMonitors, pin, subIdx)
+                            if okSub and sub and sub.getSize then
+                                local devPath = getNextDevName("mon")
+                                local monObj = {
+                                    dev = devPath,
+                                    name = "pin_" .. pin .. "#" .. subIdx,
+                                    type = "ceemonitor",
+                                    subsystem = "display",
+                                    bus = "cee",
+                                    pin = pin,
+                                    status = "READY",
+                                    methods = { "getSize", "write", "setCursorPos", "clear", "blit", "setTextScale" },
+                                    wrap = sub,
+                                    properties = { DEVNAME = devPath, PIN = pin, INDEX = subIdx, SUBSYSTEM = "display", BUS = "cee" }
+                                }
+                                table.insert(devices, wrapDeviceObject(monObj))
+                            end
+                        end
+                    else
+                        local devPath = getNextDevName("mon")
+                        local monObj = {
+                            dev = devPath,
+                            name = "pin_" .. pin,
+                            type = "ceemonitor",
+                            subsystem = "display",
+                            bus = "cee",
+                            pin = pin,
+                            status = "READY",
+                            methods = { "getSize", "write", "setCursorPos", "clear", "blit", "setTextScale" },
+                            wrap = m,
+                            properties = { DEVNAME = devPath, PIN = pin, SUBSYSTEM = "display", BUS = "cee" }
+                        }
+                        table.insert(devices, wrapDeviceObject(monObj))
+                    end
                 end
             end
             local pinDev = "/dev/sig" .. pin

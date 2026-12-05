@@ -33,11 +33,13 @@ end
 
 if not fs.exists(clean) then
     printError("cd: " .. tostring(target or "") .. ": No such file or directory")
+    if _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end
     return
 end
 
 if not fs.isDir(clean) then
     printError("cd: " .. tostring(target or "") .. ": Not a directory")
+    if _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end
     return
 end
 
@@ -45,6 +47,7 @@ end
 if systemd and systemd.checkAccess then
     if not systemd.checkAccess(clean, user, "x") then
         printError("cd: " .. tostring(target or "") .. ": Permission denied")
+        if _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end
         return
     end
 end

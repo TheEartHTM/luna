@@ -20,9 +20,11 @@ if not procs then
     return
 end
 
--- Header (Real Unix process attributes: User, PID, PPID, State, Elapsed Time, Command)
-local header = string.format("%-8s %5s %5s %-5s %6s %s",
-    "USER", "PID", "PPID", "STAT", "TIME", "COMMAND")
+local tw = (term and term.getSize and select(1, term.getSize())) or 51
+
+-- Header (Compact layout fitting 51-col screens without wrapping)
+local header = string.format("%-6s %4s %4s %-2s %5s %s",
+    "USER", "PID", "PPID", "ST", "TIME", "CMD")
 
 if isColor then
     term.setTextColor(colors.lightBlue or colors.cyan)
@@ -40,13 +42,19 @@ for _, p in ipairs(procs) do
         local secs = elapsed % 60
         local timeStr = string.format("%d:%02d", mins, secs)
 
-        local line = string.format("%-8s %5d %5d %-5s %6s %s",
-            p.user or "root",
+        local cmdStr = p.cmd or p.name or "unknown"
+        local maxCmd = math.max(8, tw - 26)
+        if #cmdStr > maxCmd then
+            cmdStr = "..." .. cmdStr:sub(-(maxCmd - 3))
+        end
+
+        local line = string.format("%-6s %4d %4d %-2s %5s %s",
+            (p.user or "root"):sub(1, 6),
             p.pid,
             p.ppid or 0,
-            p.state or "S",
+            (p.state or "S"):sub(1, 2),
             timeStr,
-            p.cmd or p.name or "unknown"
+            cmdStr
         )
         print(line)
     end

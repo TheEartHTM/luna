@@ -22,6 +22,7 @@ end
 
 if not pattern then
     printError("Usage: grep [-i] [-v] <pattern> [files...]")
+    if _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 2) end
     return
 end
 
@@ -32,11 +33,16 @@ local function matchLine(line, pat)
     if invertMatch then return not found else return found end
 end
 
+local matchedAny = false
+local hasError = false
 if #files == 0 then
     while true do
         local line = read()
         if not line then break end
-        if matchLine(line, pattern) then print(line) end
+        if matchLine(line, pattern) then
+            print(line)
+            matchedAny = true
+        end
     end
 else
     for _, f in ipairs(files) do
@@ -47,10 +53,21 @@ else
                 while true do
                     local line = h.readLine()
                     if not line then break end
-                    if matchLine(line, pattern) then print(line) end
+                    if matchLine(line, pattern) then
+                        print(line)
+                        matchedAny = true
+                    end
                 end
                 h.close()
             end
+        else
+            printError("grep: " .. f .. ": No such file or directory")
+            hasError = true
         end
     end
+end
+if hasError then
+    if _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 2) end
+elseif not matchedAny then
+    if _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end
 end

@@ -183,9 +183,9 @@
     ["path"] = "/usr/bin/extra",
     ["provides"] = "None",
     ["repo"] = "extra",
-    ["size"] = 30910,
+    ["size"] = 33761,
     ["url"] = "https://github.com/TheEartHTM/luna",
-    ["version"] = "1.1.0-1",
+    ["version"] = "1.1.0-2",
   },
   ["micro"] = {
     ["architecture"] = "any",

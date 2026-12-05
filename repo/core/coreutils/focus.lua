@@ -44,5 +44,5 @@ elseif _G.kernel and _G.kernel.setTTY then
         printError("focus: " .. tostring(err))
     end
 else
-    printError("focus: Display manager not active")
+    print("focus: Unified mirrored display active (single shared session on all monitors)")
 end

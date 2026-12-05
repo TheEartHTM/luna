@@ -25,5 +25,5 @@ elseif _G.kernel and _G.kernel.setTTY then
         printError("chvt: " .. tostring(err))
     end
 else
-    printError("chvt: Display manager not active")
+    print("chvt: Unified mirrored display active (single shared session on all monitors)")
 end

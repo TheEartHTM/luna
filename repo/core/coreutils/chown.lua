@@ -15,6 +15,7 @@ end
 
 if not spec or not target then
     printError("Usage: chown [-R] [owner][:group] <file|dir>")
+    if _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end
     return
 end
 
@@ -28,6 +29,7 @@ local function apply(path)
     local resolved = shell.resolve(path)
     if not fs.exists(resolved) then
         printError("chown: cannot access '" .. path .. "': No such file or directory")
+        if _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end
         return
     end
 

@@ -9,6 +9,7 @@ end
 local net = _G.LunaNet or (fs.exists("/usr/bin/core/net.lua") and dofile("/usr/bin/core/net.lua"))
 if not net then
     printError("nslookup: Network stack not available.")
+    if _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end
     return
 end
 
@@ -26,4 +27,5 @@ if ip then
     print(string.format("Address:   %s", ip))
 else
     print(string.format("** server can't find %s: NXDOMAIN", host))
+    if _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end
 end

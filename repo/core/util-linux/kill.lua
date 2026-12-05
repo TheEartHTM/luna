@@ -16,22 +16,28 @@ for _, a in ipairs(args) do
 end
 
 if #pids == 0 then
-    print("kill: no process ID specified")
+    printError("kill: no process ID specified")
+    if _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end
     return
 end
 
+local hasError = false
 for _, pid in ipairs(pids) do
     if _G.kernel and _G.kernel.syscall then
         local res, err, errno = _G.kernel.syscall("kill", pid, sig)
         if not res then
-            print(string.format("kill: (%d) - %s", pid, err or "failed"))
+            printError(string.format("kill: (%d) - %s", pid, err or "failed"))
+            hasError = true
         end
     elseif _G.kernel and _G.kernel.proc and _G.kernel.proc.kill then
         local ok, err = _G.kernel.proc.kill(pid, sig)
         if not ok then
-            print(string.format("kill: (%d) - %s", pid, err or "failed"))
+            printError(string.format("kill: (%d) - %s", pid, err or "failed"))
+            hasError = true
         end
     else
-        print("kill: kernel process subsystem not available")
+        printError("kill: kernel process subsystem not available")
+        hasError = true
     end
 end
+if hasError and _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end

@@ -26,6 +26,7 @@ if #files == 0 then
         count = count + 1
     end
 else
+    local hasError = false
     for _, f in ipairs(files) do
         local r = (shell and shell.resolve and shell.resolve(f)) or f
         if fs.exists(r) and not fs.isDir(r) then
@@ -40,6 +41,10 @@ else
                 end
                 h.close()
             end
+        else
+            printError("head: " .. f .. ": No such file or directory")
+            hasError = true
         end
     end
+    if hasError and _G.kernel and _G.kernel.syscall then _G.kernel.syscall("exit", 1) end
 end
