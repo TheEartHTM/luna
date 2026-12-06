@@ -148,13 +148,13 @@ for _, m in ipairs(mirrorReadMethods) do
     if m == "getSize" then
         mirrorTerm.getSize = function()
             if #mirrorTargets > 1 then
-                local maxW, maxH = 0, 0
+                local maxW, minH = 0, nil
                 for i = 2, #mirrorTargets do
                     local st = getMonState(mirrorTargets[i])
                     if st.w > maxW then maxW = st.w end
-                    if st.h > maxH then maxH = st.h end
+                    if not minH or st.h < minH then minH = st.h end
                 end
-                if maxW > 0 and maxH > 0 then return maxW, maxH end
+                if maxW > 0 and minH and minH > 0 then return maxW, minH end
             end
             local st1 = getMonState(mirrorTargets[1] or nativeTerm)
             return st1.w, st1.h
@@ -1220,6 +1220,8 @@ function proc_mgr.spawn(name, cmd, user, ppid, opts)
             if not ok then
                 if type(res) == "table" and res._LUNA_EXIT then
                     finishProcess(entry, res.code)
+                elseif tostring(res) == "Terminated" then
+                    finishProcess(entry, 130)
                 else
                     if printError then pcall(printError, tostring(res)) end
                     finishProcess(entry, 1)

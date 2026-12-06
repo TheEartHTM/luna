@@ -197,9 +197,9 @@
     ["path"] = "/usr/bin/core",
     ["provides"] = "None",
     ["repo"] = "core",
-    ["size"] = 165970,
+    ["size"] = 166097,
     ["url"] = "https://github.com/TheEartHTM/luna",
-    ["version"] = "256.4-37",
+    ["version"] = "256.4-38",
   },
   ["util-linux"] = {
     ["architecture"] = "any",

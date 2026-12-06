@@ -246,9 +246,9 @@
     ["path"] = "/usr/bin/extra",
     ["provides"] = "None",
     ["repo"] = "extra",
-    ["size"] = 72952,
+    ["size"] = 73713,
     ["url"] = "https://github.com/TheEartHTM/luna",
-    ["version"] = "1.0.0-13",
+    ["version"] = "1.0.0-15",
   },
   ["openssh"] = {
     ["architecture"] = "any",

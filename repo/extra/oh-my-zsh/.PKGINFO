@@ -1,6 +1,6 @@
 # Generated for Luna OS
 pkgname = oh-my-zsh
-pkgver = 1.0.0-13
+pkgver = 1.0.0-15
 pkgdesc = Interactive Zsh-like shell with themes, syntax highlighting, autosuggestions, and plugins
 repo = extra
 path = /usr/bin/extra

@@ -1330,11 +1330,13 @@ local function executeOne(cmdStr, pipeInput, captureRequired)
             if _G.kernel and _G.kernel.proc and _G.kernel.proc.spawn and _G.kernel.proc.wait then
                 local fn, err = loadfile(full, "t", childEnv)
                 if fn then
+                    local _, beforeY = term.getCursorPos()
                     local pid = _G.kernel.proc.spawn(cmd, full, _G.CURRENT_USER, nil, {
                         fn = function() fn(table.unpack(cArgs)) end
                     })
                     local ctrl = false
                     local killedBySig = false
+                    local TUI_CMDS = { micro = true, luaamp = true, video = true, lunavid = true, top = true, htop = true }
                     while true do
                         local pObj = _G.kernel.proc.get(pid)
                         if not pObj or pObj.state == "Z" then break end
@@ -1348,6 +1350,14 @@ local function executeOne(cmdStr, pipeInput, captureRequired)
                         elseif ev == "terminate" or (ctrl and ev == "key" and ep1 == keys.c) then
                             _G.kernel.proc.kill(pid, 15)
                             killedBySig = true
+                            local _, afterY = term.getCursorPos()
+                            if term.setBackgroundColor then term.setBackgroundColor(colors.black) end
+                            if term.setTextColor then term.setTextColor(colors.white) end
+                            if TUI_CMDS[cmd] or (afterY and beforeY and afterY < beforeY) then
+                                term.clear()
+                                term.setCursorPos(1, 1)
+                            end
+                            if _G._INVALIDATE_MON_STATE then _G._INVALIDATE_MON_STATE() end
                             print("^C")
                             break
                         end
