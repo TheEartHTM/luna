@@ -425,9 +425,9 @@ end
 
 for _, d in ipairs(filtered) do
     if isColor then term.setTextColor(getTypeColor(d.type)) end
-    io.write(string.format("%-" .. wDev .. "s ", d.dev))
+    write(string.format("%-" .. wDev .. "s ", d.dev))
     if isColor then term.setTextColor(colors.white) end
-    io.write(string.format("%-" .. wBus .. "s %-" .. wType .. "s %-" .. wIf .. "s ",
+    write(string.format("%-" .. wBus .. "s %-" .. wType .. "s %-" .. wIf .. "s ",
         d.bus or "unknown", d.type or "device", d.interface or "direct"))
 
     if isColor then
@@ -435,10 +435,10 @@ for _, d in ipairs(filtered) do
         if s:find("ONLINE") then term.setTextColor(colors.green or colors.lime)
         elseif s:find("READY") then term.setTextColor(colors.lightBlue or colors.cyan)
         else term.setTextColor(colors.yellow) end
-        io.write(s .. "\n")
+        print(s)
         term.setTextColor(colors.white)
     else
-        io.write((d.status or "READY") .. "\n")
+        print(d.status or "READY")
     end
 
     if verbose and d.methods and #d.methods > 0 then

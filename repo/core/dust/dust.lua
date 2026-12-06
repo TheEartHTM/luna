@@ -248,6 +248,13 @@ end
 
 local function resolvePackageFileUrl(remotePkg, pkgName, fPath, repoUrl)
     local filename = fs.getName(fPath)
+    local relPath = filename
+    if remotePkg.path and remotePkg.path ~= "" then
+        local base = remotePkg.path:gsub("/+$", "") .. "/"
+        if fPath:sub(1, #base) == base then
+            relPath = fPath:sub(#base + 1)
+        end
+    end
     local repo = remotePkg.repo or (pkgName == "core" and "core" or "extra")
     local pkgDir = remotePkg.package_dir or pkgName
 
@@ -286,7 +293,7 @@ local function resolvePackageFileUrl(remotePkg, pkgName, fPath, repoUrl)
         local upstreamBase = remotePkg.upstream:gsub("/+$", "")
         return upstreamBase .. "/" .. filename
     else
-        return repoUrl .. "/" .. repo .. "/" .. pkgDir .. "/" .. filename
+        return repoUrl .. "/" .. repo .. "/" .. pkgDir .. "/" .. relPath
     end
 end
 

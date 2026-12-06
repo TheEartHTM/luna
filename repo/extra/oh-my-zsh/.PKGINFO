@@ -1,0 +1,13 @@
+# Generated for Luna OS
+pkgname = oh-my-zsh
+pkgver = 1.0.0-13
+pkgdesc = Interactive Zsh-like shell with themes, syntax highlighting, autosuggestions, and plugins
+repo = extra
+path = /usr/bin/extra
+group = utils
+license = MIT
+packager = Luna Build Team
+url = https://github.com/TheEartHTM/luna
+builddate = Sat Dec 5 20:20:00 2026
+backup = /etc/conf/oh-my-zsh.conf
+deps = coreutils

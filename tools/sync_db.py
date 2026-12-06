@@ -305,6 +305,7 @@ def sync_repository(repo_root, check_only=False):
             for f in entry.get('files', []):
                 existing_map[os.path.basename(f)] = f
 
+            target_base = new_entry['path']
             files_list = []
             for rel in sorted(dir_files):
                 if rel in existing_map:

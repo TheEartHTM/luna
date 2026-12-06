@@ -6,6 +6,30 @@ local monitorList = {}
 
 local nativeTerm = term.native and term.native() or term.current()
 local mirrorTargets = { nativeTerm }
+local monState = setmetatable({}, { __mode = "k" })
+
+_G._INVALIDATE_MON_STATE = function()
+    monState = setmetatable({}, { __mode = "k" })
+end
+
+local function getMonState(t)
+    local st = monState[t]
+    if not st then
+        local w, h = 51, 19
+        local cx, cy = 1, 1
+        if t.getSize then
+            local ok, tw, th = pcall(t.getSize)
+            if ok and tw and th then w, h = tw, th end
+        end
+        if t.getCursorPos then
+            local ok, x, y = pcall(t.getCursorPos)
+            if ok and x and y then cx, cy = x, y end
+        end
+        st = { w = w, h = h, cx = cx, cy = cy, fg = nil, bg = nil }
+        monState[t] = st
+    end
+    return st
+end
 
 local mirrorTerm = {}
 local mirrorWriteMethods = {
@@ -22,11 +46,99 @@ local mirrorReadMethods = {
 }
 
 for _, m in ipairs(mirrorWriteMethods) do
-    mirrorTerm[m] = function(...)
-        for i = 1, #mirrorTargets do
-            local t = mirrorTargets[i]
-            if t and t[m] then
-                pcall(t[m], ...)
+    if m == "setTextColor" or m == "setTextColour" then
+        mirrorTerm[m] = function(c)
+            for i = 1, #mirrorTargets do
+                local t = mirrorTargets[i]
+                if t and t[m] then
+                    local st = getMonState(t)
+                    if st.fg ~= c then
+                        st.fg = c
+                        pcall(t[m], c)
+                    end
+                end
+            end
+        end
+    elseif m == "setBackgroundColor" or m == "setBackgroundColour" then
+        mirrorTerm[m] = function(c)
+            for i = 1, #mirrorTargets do
+                local t = mirrorTargets[i]
+                if t and t[m] then
+                    local st = getMonState(t)
+                    if st.bg ~= c then
+                        st.bg = c
+                        pcall(t[m], c)
+                    end
+                end
+            end
+        end
+    elseif m == "setCursorPos" then
+        mirrorTerm[m] = function(x, y)
+            x = tonumber(x) or 1
+            y = tonumber(y) or 1
+            for i = 1, #mirrorTargets do
+                local t = mirrorTargets[i]
+                if t and t.setCursorPos then
+                    local st = getMonState(t)
+                    st.cx, st.cy = x, y
+                    pcall(t.setCursorPos, x, y)
+                end
+            end
+        end
+    elseif m == "clear" then
+        mirrorTerm[m] = function()
+            for i = 1, #mirrorTargets do
+                local t = mirrorTargets[i]
+                if t and t.clear then
+                    local st = getMonState(t)
+                    st.cx, st.cy = 1, 1
+                    pcall(t.clear)
+                end
+            end
+        end
+    elseif m == "write" then
+        mirrorTerm[m] = function(s)
+            local str = tostring(s or "")
+            for i = 1, #mirrorTargets do
+                local t = mirrorTargets[i]
+                if t and t.write then
+                    local st = getMonState(t)
+                    st.cx = st.cx + #str
+                    pcall(t.write, str)
+                end
+            end
+        end
+    elseif m == "blit" then
+        mirrorTerm[m] = function(s, fg, bg)
+            local str = tostring(s or "")
+            for i = 1, #mirrorTargets do
+                local t = mirrorTargets[i]
+                if t and t.blit then
+                    local st = getMonState(t)
+                    st.cx = st.cx + #str
+                    pcall(t.blit, str, fg, bg)
+                end
+            end
+        end
+    elseif m == "scroll" then
+        mirrorTerm[m] = function(n)
+            n = tonumber(n) or 1
+            for i = 1, #mirrorTargets do
+                local t = mirrorTargets[i]
+                if t and t.scroll then
+                    local st = getMonState(t)
+                    st.cy = math.max(1, math.min(st.h, st.cy - n))
+                    pcall(t.scroll, n)
+                end
+            end
+        end
+    else
+        mirrorTerm[m] = function(...)
+            for i = 1, #mirrorTargets do
+                local t = mirrorTargets[i]
+                if t and t[m] then
+                    pcall(t[m], ...)
+                end
             end
         end
     end
@@ -35,19 +147,22 @@ end
 for _, m in ipairs(mirrorReadMethods) do
     if m == "getSize" then
         mirrorTerm.getSize = function()
-            local minW, minH = nil, nil
-            for i = 1, #mirrorTargets do
-                local t = mirrorTargets[i]
-                if t and t.getSize then
-                    local ok, w, h = pcall(t.getSize)
-                    if ok and w and h then
-                        if not minW or w < minW then minW = w end
-                        if not minH or h < minH then minH = h end
-                    end
+            if #mirrorTargets > 1 then
+                local maxW, maxH = 0, 0
+                for i = 2, #mirrorTargets do
+                    local st = getMonState(mirrorTargets[i])
+                    if st.w > maxW then maxW = st.w end
+                    if st.h > maxH then maxH = st.h end
                 end
+                if maxW > 0 and maxH > 0 then return maxW, maxH end
             end
-            if minW and minH then return minW, minH end
-            return nativeTerm.getSize()
+            local st1 = getMonState(mirrorTargets[1] or nativeTerm)
+            return st1.w, st1.h
+        end
+    elseif m == "getCursorPos" then
+        mirrorTerm.getCursorPos = function()
+            local st1 = getMonState(mirrorTargets[1] or nativeTerm)
+            return st1.cx, st1.cy
         end
     else
         mirrorTerm[m] = function(...)
@@ -244,16 +359,28 @@ local function resolveDev(devName)
     return nil, devName, false
 end
 
+local monSizeCache = setmetatable({}, { __mode = "k" })
+
+local function getCachedMonSize(m)
+    if monSizeCache[m] then return monSizeCache[m][1], monSizeCache[m][2] end
+    if m.getSize then
+        local ok, w, h = pcall(m.getSize)
+        if ok and w and h then
+            monSizeCache[m] = { w, h }
+            return w, h
+        end
+    end
+    return nil, nil
+end
+
 local function isSameMonitor(m1, m2)
     if not m1 or not m2 then return false end
     if m1 == m2 then return true end
     if type(m1) == "table" and type(m2) == "table" then
-        if m1.getSize and m2.getSize then
-            local okS1, w1, h1 = pcall(m1.getSize)
-            local okS2, w2, h2 = pcall(m2.getSize)
-            if okS1 and okS2 and (w1 ~= w2 or h1 ~= h2) then
-                return false
-            end
+        local w1, h1 = getCachedMonSize(m1)
+        local w2, h2 = getCachedMonSize(m2)
+        if w1 and w2 and (w1 ~= w2 or h1 ~= h2) then
+            return false
         end
         if m1.getCursorPos and m2.getCursorPos and m1.setCursorPos then
             local ok1, x1, y1 = pcall(m1.getCursorPos)
@@ -386,7 +513,7 @@ local function createMultiTerm(monList)
     end
 
     local queryMethods = {
-        "getCursorPos", "getCursorBlink", "getSize", "getTextColor",
+        "getCursorPos", "getCursorBlink", "getTextColor",
         "getTextColour", "getBackgroundColor", "getBackgroundColour",
         "isColor", "isColour", "getPaletteColor", "getPaletteColour"
     }
@@ -395,6 +522,26 @@ local function createMultiTerm(monList)
             local primary = monList[1]
             if primary and primary[method] then return primary[method](...) end
         end
+    end
+
+    multi.getSize = function()
+        if #monList > 1 then
+            local maxW, maxH = 0, 0
+            for i = 2, #monList do
+                local m = monList[i]
+                if m and m.getSize then
+                    local ok, w, h = pcall(m.getSize)
+                    if ok and w and h then
+                        if w > maxW then maxW = w end
+                        if h > maxH then maxH = h end
+                    end
+                end
+            end
+            if maxW > 0 and maxH > 0 then return maxW, maxH end
+        end
+        local primary = monList[1]
+        if primary and primary.getSize then return primary.getSize() end
+        return 51, 19
     end
 
     multi.setTextScale = function(s)
@@ -700,7 +847,9 @@ local function rebuildMirrorDisplay(clearScreens)
 
     _G._DEVICE_MONITORS = devMonitors
     _G._MONITOR_LIST = monitorList
+    _G._MIRROR_TARGETS = mirrorTargets
     _G.DUAL_TERM = mirrorTerm
+    monState = setmetatable({}, { __mode = "k" })
 end
 
 local function initDisplay()
@@ -1611,7 +1760,7 @@ syscall_table[SYS.DEVLIST] = function(callerUser)
                     if subObj then
                         local isDup = false
                         for _, existing in ipairs(seenMonObjs) do
-                            if isSameMonitor(existing, subObj) then
+                            if existing == subObj then
                                 isDup = true
                                 break
                             end
@@ -1704,7 +1853,7 @@ syscall_table[SYS.DEVLIST] = function(callerUser)
                     status = status,
                     methods = { "claimHubPin", "releaseHubPin", "hubSendPeers", "listHubClaims", "hubInfo" }
                 })
-                if tonumber(hId) then
+                if status ~= "NO_POWER" and tonumber(hId) then
                     for pin = 1, hPins do
                         appendCeePinDevices({ tonumber(hId), pin }, pin, tonumber(hId))
                     end
@@ -1720,16 +1869,18 @@ syscall_table[SYS.DEVLIST] = function(callerUser)
         local skip = false
 
         if pType == "monitor" or pType == "ceemonitor" then
-            local wrapped = peripheral.wrap(name)
-            if wrapped then
-                for _, existing in ipairs(seenMonObjs) do
-                    if isSameMonitor(existing, wrapped) then
-                        skip = true
-                        break
+            if isSide then
+                local wrapped = peripheral.wrap(name)
+                if wrapped then
+                    for _, existing in ipairs(seenMonObjs) do
+                        if isSameMonitor(existing, wrapped) then
+                            skip = true
+                            break
+                        end
                     end
-                end
-                if not skip then
-                    table.insert(seenMonObjs, wrapped)
+                    if not skip then
+                        table.insert(seenMonObjs, wrapped)
+                    end
                 end
             end
         elseif isSide and (pType == "speaker" or pType == "cee_speaker") and ceeSpeakerCount > 0 then
@@ -1763,7 +1914,10 @@ syscall_table[SYS.DEVLIST] = function(callerUser)
                 devName = "hub" .. idx
             end
 
-            local methods = peripheral.getMethods(name) or {}
+            local methods = {}
+            if pType ~= "drive" and pType ~= "cee_memory" and pType ~= "memory_module" then
+                methods = peripheral.getMethods(name) or {}
+            end
             table.insert(devList, {
                 dev = "/dev/" .. devName,
                 bus = isSide and "side" or "network",
@@ -1853,11 +2007,102 @@ _G._ORIG_WRITE = origWrite
 _G._ORIG_PRINT = origPrint
 _G._ORIG_PRINT_ERROR = origPrintError
 
+local function writeToTarget(t, text)
+    if not (t and t.write and t.setCursorPos) then return end
+    local st = getMonState(t)
+    local w, h = st.w, st.h
+    if not (w and h and w > 0 and h > 0) then return end
+    local x, y = st.cx, st.cy
+
+    local function newLine()
+        if y + 1 <= h then
+            y = y + 1
+            x = 1
+        else
+            if t.scroll then pcall(t.scroll, 1) end
+            y = h
+            x = 1
+        end
+        st.cx, st.cy = x, y
+        pcall(t.setCursorPos, x, y)
+        if t.clearLine then pcall(t.clearLine) end
+    end
+
+    local s = tostring(text or "")
+    local idx = 1
+    local len = #s
+    while idx <= len do
+        local nl = s:find("\n", idx, true)
+        local seg = nl and s:sub(idx, nl - 1) or s:sub(idx)
+        local pos = 1
+        local segLen = #seg
+        while pos <= segLen do
+            if x > w then newLine() end
+            local space = w - x + 1
+            local rem = segLen - pos + 1
+            if rem <= space then
+                local chunk = seg:sub(pos)
+                pcall(t.write, chunk)
+                x = x + #chunk
+                st.cx, st.cy = x, y
+                pos = segLen + 1
+            else
+                local nextWord = seg:match("^([^%s]+)", pos)
+                if nextWord and #nextWord > space and #nextWord <= w and x > 1 then
+                    newLine()
+                else
+                    -- Prefer breaking at a space so words/columns are not split mid-word
+                    local cut = pos + space - 1
+                    local breakAt = nil
+                    for k = cut, pos, -1 do
+                        if seg:sub(k, k) == " " then
+                            breakAt = k
+                            break
+                        end
+                    end
+                    if breakAt and breakAt > pos then
+                        local chunk = seg:sub(pos, breakAt - 1)
+                        pcall(t.write, chunk)
+                        pos = breakAt + 1
+                        while pos <= segLen and seg:sub(pos, pos) == " " do
+                            pos = pos + 1
+                        end
+                        newLine()
+                    else
+                        local chunk = seg:sub(pos, cut)
+                        pcall(t.write, chunk)
+                        x = x + #chunk
+                        st.cx, st.cy = x, y
+                        pos = cut + 1
+                        if pos <= segLen then newLine() end
+                    end
+                end
+            end
+        end
+        if nl then
+            newLine()
+            idx = nl + 1
+        else
+            break
+        end
+    end
+end
+
+local function writeMirroredText(text)
+    for i = 1, #mirrorTargets do
+        writeToTarget(mirrorTargets[i], text)
+    end
+end
+
 _G.write = function(sText)
     local p = proc_mgr.current()
     local fd1 = p and p.fds and p.fds[1]
     if fd1 and fd1.kind ~= "tty" then
         dispatch_syscall(SYS.WRITE, 1, tostring(sText or ""))
+        return 0
+    end
+    if getCoroTerm() == mirrorTerm and #mirrorTargets > 1 then
+        writeMirroredText(tostring(sText or ""))
         return 0
     end
     return origWrite(sText)
@@ -1873,6 +2118,13 @@ _G.print = function(...)
         dispatch_syscall(SYS.WRITE, 1, table.concat(parts, " ") .. "\n")
         return 0
     end
+    if getCoroTerm() == mirrorTerm and #mirrorTargets > 1 then
+        local n = select("#", ...)
+        local parts = {}
+        for i = 1, n do parts[i] = tostring(select(i, ...)) end
+        writeMirroredText(table.concat(parts, " ") .. "\n")
+        return 0
+    end
     return origPrint(...)
 end
 
@@ -1884,6 +2136,20 @@ _G.printError = function(...)
         local parts = {}
         for i = 1, n do parts[i] = tostring(select(i, ...)) end
         dispatch_syscall(SYS.WRITE, 2, table.concat(parts, " ") .. "\n")
+        return
+    end
+    if getCoroTerm() == mirrorTerm and #mirrorTargets > 1 then
+        local prevColor = mirrorTerm.getTextColor and mirrorTerm.getTextColor() or colors.white
+        if mirrorTerm.isColor and mirrorTerm.isColor() then
+            mirrorTerm.setTextColor(colors.red)
+        end
+        local n = select("#", ...)
+        local parts = {}
+        for i = 1, n do parts[i] = tostring(select(i, ...)) end
+        writeMirroredText(table.concat(parts, " ") .. "\n")
+        if mirrorTerm.isColor and mirrorTerm.isColor() then
+            mirrorTerm.setTextColor(prevColor)
+        end
         return
     end
     return origPrintError(...)
@@ -2591,6 +2857,14 @@ local function runLunaShell()
                     sFn("--login")
                 end
             })
+            while true do
+                local pObj = proc_mgr.get(shPid)
+                if not pObj or pObj.state == "Z" then break end
+                local ev, evPid = os.pullEventRaw()
+                if ev == "process_exit" and evPid == shPid then
+                    break
+                end
+            end
             proc_mgr.wait(shPid)
             return
         elseif printError then
@@ -2756,10 +3030,13 @@ local function runBackgroundServices()
             end
         end
 
-        -- Hot-plug monitor detection: invalidate devlist cache and update mirror output
-        if ev == "peripheral" or ev == "peripheral_detach" then
+        -- Hot-plug monitor detection: invalidate devlist/size caches and update mirror output
+        if ev == "peripheral" or ev == "peripheral_detach" or ev == "monitor_resize" or ev == "term_resize" then
             cachedDevList = nil
-            pcall(rebuildMirrorDisplay, false)
+            monState = setmetatable({}, { __mode = "k" })
+            if ev == "peripheral" or ev == "peripheral_detach" then
+                pcall(rebuildMirrorDisplay, false)
+            end
         end
 
         -- Step active child processes spawned via proc_mgr.spawn (respecting coroutine event filters!)
